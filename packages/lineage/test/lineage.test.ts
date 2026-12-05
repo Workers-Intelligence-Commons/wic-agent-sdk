@@ -1,0 +1,180 @@
+import { describe, expect, test } from 'bun:test'
+import { Effect } from 'effect'
+
+import {
+  ANSWER,
+  ASK,
+  CREATE_CHILD,
+  decideLineage,
+  LineageCrashed,
+  LineageFailed,
+  lineageFromPromise,
+  parseCall,
+  SEND_MESSAGE,
+  STOP_CONVERSATION,
+} from '@workers-intelligence-commons/lineage'
+
+import { call, say, world } from './world.ts'
+
+describe('the lineage rules', () => {
+  const root = { id: 'root', ancestors: [] }
+  const a = { id: 'a', ancestors: ['root'] }
+  const b = { id: 'b', ancestors: ['root'] }
+  const ax = { id: 'a/x', ancestors: ['a', 'root'] }
+  const other = { id: 'other', ancestors: [] }
+
+  const spent = (tool: Parameters<typeof decideLineage>[0]) =>
+    decideLineage(tool, { caller: a, target: b, budgetLeft: 0 }).answer
+
+  test('a conversation stops its descendants, and nothing else', () => {
+    const stop = (caller: typeof a, target: typeof a) =>
+      decideLineage(STOP_CONVERSATION, { caller, target, budgetLeft: 5 }).answer
+    expect(stop(root, a)).toBe('allow')
+    expect(stop(root, ax)).toBe('allow')
+    expect(stop(a, ax)).toBe('allow')
+    expect(stop(a, b)).toBe('deny')
+    expect(stop(a, root)).toBe('deny')
+    expect(stop(ax, a)).toBe('deny')
+    expect(stop(a, a)).toBe('deny')
+  })
+
+  test('messages, questions and answers stay inside one tree', () => {
+    for (const tool of [SEND_MESSAGE, ASK, ANSWER] as const) {
+      const decide = (caller: typeof a, target: typeof a) =>
+        decideLineage(tool, { caller, target, budgetLeft: 5 }).answer
+      expect(decide(a, b)).toBe('allow')
+      expect(decide(ax, root)).toBe('allow')
+      expect(decide(a, other)).toBe('deny')
+      expect(decide(a, a)).toBe('deny')
+    }
+  })
+
+  test('a spent budget denies creating, messaging and asking, but not answering', () => {
+    expect(spent(CREATE_CHILD)).toBe('deny')
+    expect(spent(SEND_MESSAGE)).toBe('deny')
+    expect(spent(ASK)).toBe('deny')
+    expect(spent(ANSWER)).toBe('allow')
+  })
+
+  test('an input that lacks a field is refused with what is missing', () => {
+    expect(parseCall(SEND_MESSAGE, { conversation: 'a' })).toEqual({
+      error: 'The input needs text as text.',
+    })
+    expect(parseCall(CREATE_CHILD, { name: 'a/b', task: 't' })).toEqual({
+      error: 'A name cannot contain "/".',
+    })
+  })
+})
+
+const sendToA = (id: string) => call(id, SEND_MESSAGE, { conversation: 'a', text: `hello ${id}` })
+
+describe('conversations in a tree', () => {
+  test('an awaited delegation gets the child’s result as the outcome of its call', async () => {
+    const w = world({
+      root: (_r, n) =>
+        n === 0 ? call('c1', CREATE_CHILD, { name: 'helper', task: 'Add 2 and 2.' }) : say('Done.'),
+      'root/helper': (_r, n) =>
+        n === 0 ? call('h1', ANSWER, { conversation: 'root', question: 'c1', text: '4' }) : say(''),
+    })
+    await w.run('root', 'Delegate the sum.')
+
+    expect(w.tree.created).toEqual(['root/helper'])
+    const task = w.items('root/helper').find((i) => i.kind === 'agent_message')
+    expect(task?.kind === 'agent_message' && task.agent).toBe('root')
+    expect(task?.kind === 'agent_message' && task.trust).toBe('known')
+    expect(JSON.stringify(task)).toContain('question \\"c1\\"')
+    expect(w.results('root')).toEqual([
+      { callId: 'c1', text: 'From conversation "root/helper":\n\n4', isError: false },
+    ])
+    expect(w.items('root').at(-1)).toMatchObject({ kind: 'text', text: 'Done.' })
+  })
+
+  test('a child created in the background is reached by its name, and stops with its subtree', async () => {
+    const w = world({
+      root: (_r, n) =>
+        n === 0
+          ? call('c1', CREATE_CHILD, { name: 'h', task: 'Wait.', background: true })
+          : n === 1
+            ? call('c2', STOP_CONVERSATION, { conversation: 'h' })
+            : say('Stopped.'),
+    })
+    w.tree.link('root/h/deep', 'root/h')
+    await w.run('root', 'Go.')
+    expect(w.tree.stopped).toEqual(['root/h', 'root/h/deep'])
+    expect(w.results('root').find((r) => r.callId === 'c2')?.text).toBe(
+      'Stopped root/h and 1 conversation below it.',
+    )
+  })
+
+  test('a conversation cannot stop its parent or its sibling', async () => {
+    const w = world({
+      a: (_r, n) =>
+        n === 0
+          ? [
+              ...call('s1', STOP_CONVERSATION, { conversation: 'root' }),
+              ...call('s2', STOP_CONVERSATION, { conversation: 'b' }),
+            ]
+          : say('Tried.'),
+    })
+    w.tree.link('a', 'root')
+    w.tree.link('b', 'root')
+    await w.run('a', 'Stop the others.')
+    expect(w.tree.stopped).toEqual([])
+    expect(w.results('a').map((r) => [r.callId, r.isError])).toEqual([
+      ['s1', true],
+      ['s2', true],
+    ])
+    expect(w.results('a')[0]?.text).toContain('can stop only its children')
+    const decision = w.items('a').find((i) => i.kind === 'permission')
+    expect(decision).toMatchObject({ answer: 'deny', decidedBy: 'lineage' })
+  })
+
+  test('messages between agents stop once the tree’s budget is spent', async () => {
+    const w = world({ root: (_r, n) => (n < 3 ? sendToA(`m${n}`) : say('Enough.')) }, 2)
+    w.tree.link('a', 'root')
+    await w.run('root', 'Talk to a.')
+    expect(w.results('root').map((r) => r.isError)).toEqual([false, false, true])
+    expect(w.results('root')[2]?.text).toContain('budget for messages between agents')
+    expect(w.items('a').filter((i) => i.kind === 'agent_message')).toHaveLength(2)
+  })
+
+  test('a question goes only to a conversation of the same tree', async () => {
+    const w = world({
+      root: (_r, n) =>
+        n === 0 ? call('q1', ASK, { conversation: 'stranger', question: '?' }) : say(''),
+    })
+    await w.run('root', 'Ask.')
+    expect(w.results('root')[0]).toMatchObject({ isError: true })
+    expect(w.results('root')[0]?.text).toContain('not in the same tree')
+  })
+})
+
+describe('lineageFromPromise', () => {
+  const base = {
+    create: () => undefined,
+    parentOf: () => null,
+    childrenOf: () => [],
+    deliver: () => undefined,
+    stop: () => undefined,
+    budgetLeft: () => 1,
+    spend: () => true,
+  }
+
+  test('keeps a LineageFailed and turns any other throw into LineageCrashed', async () => {
+    const port = lineageFromPromise({
+      ...base,
+      parentOf: async () => {
+        throw { _tag: 'LineageFailed', message: 'unknown conversation' }
+      },
+      childrenOf: () => {
+        throw new Error('boom')
+      },
+    })
+    const failed = await Effect.runPromise(Effect.flip(port.parentOf('x')))
+    expect(failed).toBeInstanceOf(LineageFailed)
+    expect(failed).toMatchObject({ message: 'unknown conversation' })
+    const crashed = await Effect.runPromise(Effect.flip(port.childrenOf('x')))
+    expect(crashed).toBeInstanceOf(LineageCrashed)
+    expect(await Effect.runPromise(port.budgetLeft('x'))).toBe(1)
+  })
+})
