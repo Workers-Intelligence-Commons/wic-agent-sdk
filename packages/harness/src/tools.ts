@@ -151,17 +151,46 @@ export function searchTools(specs: readonly ToolSpec[], query: string): ToolSpec
 
 /**
  * What `search_tools` returns: each tool's own input schema and modes. The background choice goes
- * on `call_tool`, so it is not added to the schemas listed here.
+ * on `call_tool`, so it is not added to the schemas listed here. `readSearchResult` reads it back.
  */
 export function searchResult(specs: readonly ToolSpec[], query: unknown): string {
   const found = searchTools(specs, typeof query === 'string' ? query : '')
   if (found.length === 0) return 'No tool matches.'
   return JSON.stringify(
-    found.map((spec) => ({
+    found.map((spec): PresentedTool => ({
       name: spec.name,
       description: spec.description,
       inputSchema: spec.inputSchema,
       modes: spec.modes,
     })),
   )
+}
+
+/**
+ * The tools the text of a `search_tools` result describes; none for any other text. A model
+ * adapter that loads tools natively learns them from here.
+ */
+export function readSearchResult(text: string): PresentedTool[] {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(text)
+  } catch {
+    return []
+  }
+  if (!Array.isArray(parsed)) return []
+  return parsed.flatMap((t: unknown) => {
+    const tool = asRecord(t)
+    if (!tool || typeof tool['name'] !== 'string') return []
+    const modes = Array.isArray(tool['modes'])
+      ? tool['modes'].filter((m): m is CallMode => m === 'awaited' || m === 'background')
+      : []
+    return [
+      {
+        name: tool['name'],
+        description: typeof tool['description'] === 'string' ? tool['description'] : '',
+        inputSchema: asRecord(tool['inputSchema']) ?? {},
+        modes,
+      },
+    ]
+  })
 }

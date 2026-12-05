@@ -23,6 +23,7 @@ import {
   type ModelRequest,
   type Part,
   type PresentedTool,
+  readSearchResult,
   SEARCH_TOOL,
 } from '@workers-intelligence-commons/harness'
 import { type TranscriptEntry, toTranscript } from '@workers-intelligence-commons/harness/codecs'
@@ -93,30 +94,10 @@ const piTool = (tool: Pick<PresentedTool, 'name' | 'description' | 'inputSchema'
 const isObject = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value)
 
-/**
- * The tools a `search_tools` result describes. The harness writes them as a JSON list of presented
- * tools; any other text, such as "No tool matches.", describes none.
- */
+/** The tools a `search_tools` result describes, as the harness writes them. */
 function foundTools(output: readonly Part[]): Tool[] {
   const text = output.flatMap((p) => (p.type === 'text' ? [p.text] : [])).join('')
-  let parsed: unknown
-  try {
-    parsed = JSON.parse(text)
-  } catch {
-    return []
-  }
-  if (!Array.isArray(parsed)) return []
-  return parsed.flatMap((t: unknown) =>
-    isObject(t) && typeof t.name === 'string'
-      ? [
-          piTool({
-            name: t.name,
-            description: typeof t.description === 'string' ? t.description : '',
-            inputSchema: isObject(t.inputSchema) ? t.inputSchema : {},
-          }),
-        ]
-      : [],
-  )
+  return readSearchResult(text).map(piTool)
 }
 
 /** A direct call to a loaded tool, as the `call_tool` call the harness understands. */

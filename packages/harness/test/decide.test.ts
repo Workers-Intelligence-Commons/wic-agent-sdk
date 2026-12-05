@@ -3,8 +3,8 @@ import { describe, expect, test } from 'bun:test'
 import { accept, type InputBody, next, record } from '../src/decide.ts'
 import type { Item, ItemOf } from '../src/journal.ts'
 import { replay } from '../src/state.ts'
-import { BACKGROUND_ARGUMENT } from '../src/tools.ts'
-import { callTool, conversation, either, say, textOf } from './driver.ts'
+import { BACKGROUND_ARGUMENT, readSearchResult, searchResult } from '../src/tools.ts'
+import { callTool, conversation, either, job, say, textOf } from './driver.ts'
 
 const hello: InputBody = { type: 'message', parts: [{ type: 'text', text: 'Hello' }] }
 const kinds = (items: readonly Item[]) => items.map((i) => i.kind)
@@ -518,6 +518,20 @@ describe('free text and say', () => {
 })
 
 describe('tools', () => {
+  test('a search result reads back as the tools it lists, and any other text as none', () => {
+    const text = searchResult([either, job], 'runs either way')
+    expect(readSearchResult(text)).toEqual([
+      {
+        name: 'either',
+        description: 'Runs either way.',
+        inputSchema: { type: 'object', properties: { q: { type: 'string' } } },
+        modes: ['awaited', 'background'],
+      },
+    ])
+    expect(readSearchResult(searchResult([job], 'nothing like it'))).toEqual([])
+    expect(readSearchResult('{"name": "x"}')).toEqual([])
+  })
+
   test('the open mode presents only search and call, whatever the application declares', () => {
     const c = conversation({ model: () => say('Hi') }, { toolMode: 'open' })
     c.send(hello)
