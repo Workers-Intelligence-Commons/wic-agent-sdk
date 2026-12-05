@@ -3,6 +3,7 @@ import { describe, expect, test } from 'bun:test'
 import { accept, type InputBody, next, record } from '../src/decide.ts'
 import type { Item, ItemOf } from '../src/journal.ts'
 import { replay } from '../src/state.ts'
+import { compactionRange } from '../src/view.ts'
 import { BACKGROUND_ARGUMENT, readSearchResult, searchResult } from '../src/tools.ts'
 import { callTool, conversation, either, job, say, textOf } from './driver.ts'
 
@@ -621,5 +622,19 @@ describe('compaction', () => {
     expect(resultIds.every((id) => callIds.includes(id))).toBe(true)
     // Nothing leaves the journal.
     expect(c.journal.filter((i) => i.kind === 'message')).toHaveLength(3)
+  })
+  test('context that waits for the next call does not open a turn, so the turn is kept whole', () => {
+    const at = '2026-01-01T00:00:00.000Z'
+    const long = [{ type: 'text' as const, text: 'x'.repeat(300) }]
+    const items: Item[] = [
+      { id: 'a', at, kind: 'message', parts: long },
+      { id: 'r', at, kind: 'text', text: 'y'.repeat(300) },
+      { id: 'b', at, kind: 'message', parts: long },
+      { id: 'k', at, kind: 'tool_call', callId: 'k1', tool: 'echo', input: {}, mode: 'awaited' },
+      { id: 'd', at, kind: 'context', role: 'user', trust: 'owner', parts: long, defer: true },
+      { id: 'o', at, kind: 'tool_result', callId: 'k1', output: long },
+    ]
+    // The turn opened at `b`: only what came before it is summarized.
+    expect(compactionRange(items, 500)).toEqual({ from: 'a', to: 'r' })
   })
 })

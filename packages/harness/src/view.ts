@@ -105,9 +105,10 @@ export function viewSize(view: readonly ViewEntry[]): number {
   return size
 }
 
+// Context that waits for the next model call starts no turn.
 const opensTurn = (i: ViewEntry) =>
   i.kind === 'message' ||
-  i.kind === 'context' ||
+  (i.kind === 'context' && i.defer !== true) ||
   i.kind === 'agent_message' ||
   i.kind === 'tool_outcome'
 
