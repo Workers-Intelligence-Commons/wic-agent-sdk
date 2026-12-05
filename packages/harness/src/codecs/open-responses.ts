@@ -4,7 +4,7 @@
 // `previous_response_id`.
 
 import type { AssistantPart } from '../decide.ts'
-import type { Part, PresentedTool, ReasoningLevel } from '../journal.ts'
+import type { ModelUsage, Part, PresentedTool, ReasoningLevel } from '../journal.ts'
 import type { ModelEvent, ModelRequest } from '../ports.ts'
 import { toTranscript, type TranscriptEntry } from './transcript.ts'
 
@@ -161,12 +161,6 @@ export function toOpenResponsesRequest(
     ...(options.temperature !== undefined ? { temperature: options.temperature } : {}),
   }
 }
-
-/**
- * Tokens of one response, as the provider counts them. `input` excludes the cached tokens, which
- * `cacheRead` and `cacheWrite` count apart.
- */
-export type ModelUsage = { input: number; output: number; cacheRead: number; cacheWrite: number }
 
 type ResponseUsage = {
   input_tokens?: number

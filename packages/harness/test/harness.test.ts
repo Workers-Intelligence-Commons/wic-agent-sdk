@@ -20,11 +20,13 @@ import {
   journalFromPromise,
   journalViolations,
   memoryJournal,
+  ModelCutShort,
   ModelFailed,
   modelFromPromise,
   type ModelEvent,
   type ModelPort,
   type ModelRequest,
+  type ModelUsage,
   type PermissionAnswer,
   type PermissionRequest,
   permissionsFromPromise,
@@ -44,7 +46,15 @@ import { viewSize } from '../src/view.ts'
 /** Characters a request may take, by the harness's estimate, out of a context of `tokens`. */
 const requestChars = (tokens: number) => Math.floor(tokens * CHARS_PER_TOKEN * (1 - RESPONSE_SHARE))
 
-type Answer = AssistantPart[] | { error: string }
+/**
+ * A response, a refusal by the provider, or a response cut short after streaming `parts`; `usage`
+ * is sent before the stream ends or fails.
+ */
+type Answer = (
+  | AssistantPart[]
+  | { error: string; status?: number; retryable?: boolean }
+  | { cutShort: ModelCutShort['reason']; parts: AssistantPart[] }
+) & { usage?: ModelUsage }
 type Script = (request: ModelRequest, n: number) => Answer
 
 const echo: ToolSpec = {
@@ -80,12 +90,26 @@ function scriptedModel(script: Script, requests: ModelRequest[], contextSize = 1
     contextSize,
     reasoningLevels: ['off', 'low', 'high'],
     stream: (request) =>
-      Stream.suspend(() => {
+      Stream.suspend((): Stream.Stream<ModelEvent, ModelFailed | ModelCutShort> => {
         requests.push(request)
         const answer = script(request, n++)
-        if (!Array.isArray(answer)) return Stream.fail(new ModelFailed({ message: answer.error }))
-        return Stream.fromIterable(
-          answer.flatMap((part): ModelEvent[] =>
+        const usage: ModelEvent[] = answer.usage ? [{ type: 'usage', usage: answer.usage }] : []
+        if ('error' in answer) {
+          const { error, status, retryable } = answer
+          const failure = new ModelFailed({
+            message: error,
+            retryable: retryable ?? false,
+            ...(status !== undefined ? { status } : {}),
+          })
+          return Stream.concat(Stream.fromIterable(usage), Stream.fail(failure))
+        }
+        if ('cutShort' in answer) {
+          const failure = new ModelCutShort({ reason: answer.cutShort, message: 'Cut.' })
+          const parts = answer.parts.map((part): ModelEvent => ({ type: 'part', part }))
+          return Stream.concat(Stream.fromIterable([...parts, ...usage]), Stream.fail(failure))
+        }
+        return Stream.fromIterable([
+          ...answer.flatMap((part): ModelEvent[] =>
             part.type === 'text'
               ? [
                   { type: 'text_delta', text: part.text.slice(0, 2) },
@@ -94,7 +118,8 @@ function scriptedModel(script: Script, requests: ModelRequest[], contextSize = 1
                 ]
               : [{ type: 'part', part }],
           ),
-        )
+          ...usage,
+        ])
       }),
   }
 }
@@ -158,6 +183,14 @@ function world(w: World) {
     items: () => journal.items('c1'),
   }
 }
+
+/** Tokens a scripted response reports, told apart by its output count. */
+const usage = (output: number): ModelUsage => ({
+  input: 100,
+  output,
+  cacheRead: 40,
+  cacheWrite: 10,
+})
 
 const finalOf = (events: readonly (HarnessEvent | SendFailed)[]) => events.at(-1)
 const written = (events: readonly (HarnessEvent | SendFailed)[]) =>
@@ -264,7 +297,52 @@ describe('send', () => {
     expect(last(w.items(), 'model_failed')?.error).toBe('503')
     expect(events).toContainEqual({
       type: 'port_failure',
-      failure: new ModelFailed({ message: '503' }),
+      failure: new ModelFailed({ message: '503', retryable: false }),
+    })
+    expect(finalOf(events)).toEqual({ type: 'final', final: { type: 'call_back' } })
+  })
+
+  test('the usage of each response is written on its last item, and never reaches the model', async () => {
+    const w = world({
+      model: (_, n) =>
+        Object.assign(n === 0 ? [...say('Looking'), ...call('k1', 'echo')] : say('Done'), {
+          usage: usage(n + 1),
+        }),
+    })
+    await w.send(hello)
+    const counted = w.items().flatMap((i) => ('usage' in i ? [[i.kind, i.usage]] : []))
+    expect(counted).toEqual([
+      ['tool_call', usage(1)],
+      ['text', usage(2)],
+    ])
+    for (const request of w.requests) {
+      for (const entry of request.view) expect('usage' in entry).toBe(false)
+    }
+  })
+
+  test('a model failure keeps its status, its retryability and the tokens it spent', async () => {
+    const spent: ModelUsage = { input: 50, output: 0, cacheRead: 0, cacheWrite: 0 }
+    const w = world({
+      model: () => ({ error: 'slow down', status: 429, retryable: true, usage: spent }),
+    })
+    const events = await w.send(hello)
+    expect(events).toContainEqual({
+      type: 'port_failure',
+      failure: new ModelFailed({ message: 'slow down', status: 429, retryable: true }),
+    })
+    expect(last(w.items(), 'model_failed')).toMatchObject({ error: 'slow down', usage: spent })
+  })
+
+  test('a response cut short writes none of its parts, so a truncated call never runs', async () => {
+    const w = world({
+      model: () => ({ cutShort: 'output_limit', parts: call('k1', 'echo', { text: 'tru' }) }),
+    })
+    const events = await w.send(hello)
+    expect(kinds(w.items())).toEqual(['opened', 'message', 'model_failed'])
+    expect(w.runs).toEqual([])
+    expect(events).toContainEqual({
+      type: 'port_failure',
+      failure: new ModelCutShort({ reason: 'output_limit', message: 'Cut.' }),
     })
     expect(finalOf(events)).toEqual({ type: 'final', final: { type: 'call_back' } })
   })

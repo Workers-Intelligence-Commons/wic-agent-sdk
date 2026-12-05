@@ -9,6 +9,7 @@ import type {
   CallMode,
   Item,
   Meta,
+  ModelUsage,
   Part,
   PermissionAnswer,
   PresentedTool,
@@ -35,18 +36,26 @@ export type ModelRequest = {
 
 /**
  * What a model streams. Deltas reach the application as they come; the response is made of the
- * `part` events alone, so an adapter sends each part whole once it is complete.
+ * `part` events alone, so an adapter sends each part whole once it is complete. Every adapter
+ * sends `usage` once per response, before its stream ends or fails, when the provider counted the
+ * tokens; the harness writes it into the journal with the response.
  */
 export type ModelEvent =
   | { type: 'text_delta'; text: string }
   | { type: 'reasoning_delta'; text: string }
   | { type: 'part'; part: AssistantPart }
+  | { type: 'usage'; usage: ModelUsage }
 
 export type ModelPort = {
   /** Tokens the model accepts in one request; the harness compacts before a request exceeds it. */
   readonly contextSize: number
   /** Levels the model accepts; a level chosen by the person maps to the closest one. */
   readonly reasoningLevels: readonly ReasoningLevel[]
+  /**
+   * Streams one response. A response the provider cut short, at the output token limit or by a
+   * content filter, fails with `ModelCutShort` and sends none of its parts, so that a truncated
+   * call never reaches the harness.
+   */
   readonly stream: (request: ModelRequest) => Stream.Stream<ModelEvent, ModelFailure>
 }
 

@@ -5,6 +5,7 @@ import {
   createHarness,
   type HarnessEvent,
   memoryJournal,
+  ModelCutShort,
   ModelFailed,
   type ModelRequest,
   permissionsFromPromise,
@@ -14,8 +15,6 @@ import {
 import { modelConformance, runSuite } from '@workers-intelligence-commons/testing'
 
 import {
-  isRetryableStatus,
-  type ModelUsage,
   openResponsesModel,
   type OpenResponsesModelOptions,
 } from '@workers-intelligence-commons/model-compat'
@@ -182,8 +181,7 @@ describe('openResponsesModel', () => {
     ])
   })
 
-  test('reports the usage of each response', async () => {
-    const usages: ModelUsage[] = []
+  test('reports the usage of each response as an event, the cached tokens apart', async () => {
     const { fetch } = fakeFetch([
       () =>
         streamResponse([
@@ -194,8 +192,56 @@ describe('openResponsesModel', () => {
           }),
         ]),
     ])
-    await run(model(fetch, { onUsage: (usage) => usages.push(usage) }))
-    expect(usages).toEqual([{ input: 40, output: 7, cacheRead: 60, cacheWrite: 0 }])
+    const exit = await run(model(fetch))
+    expect(Exit.isSuccess(exit) && exit.value).toEqual([
+      { type: 'part', part: { type: 'text', text: 'ok' } },
+      { type: 'usage', usage: { input: 40, output: 7, cacheRead: 60, cacheWrite: 0 } },
+    ])
+  })
+
+  test('a response cut at the output limit fails after its usage, without its parts', async () => {
+    const { fetch } = fakeFetch([
+      () =>
+        streamResponse([
+          {
+            type: 'response.incomplete',
+            response: {
+              incomplete_details: { reason: 'max_output_tokens' },
+              output: [{ type: 'function_call', call_id: 'k1', name: 'echo', arguments: '{"te' }],
+              usage: { input_tokens: 10, output_tokens: 64 },
+            },
+          },
+        ]),
+    ])
+    const events: unknown[] = []
+    const exit = await Effect.runPromiseExit(
+      Stream.runForEach(model(fetch).stream(request), (e) => Effect.sync(() => events.push(e))),
+    )
+    expect(events).toEqual([
+      { type: 'usage', usage: { input: 10, output: 64, cacheRead: 0, cacheWrite: 0 } },
+    ])
+    expect(failureOf(exit)).toEqual(
+      new ModelCutShort({
+        reason: 'output_limit',
+        message: 'The response stopped early: max_output_tokens.',
+      }),
+    )
+  })
+
+  test('a response stopped by a content filter fails with that reason', async () => {
+    const { fetch } = fakeFetch([
+      () =>
+        streamResponse([
+          {
+            type: 'response.incomplete',
+            response: { incomplete_details: { reason: 'content_filter' }, output: [] },
+          },
+        ]),
+    ])
+    expect(failureOf(await run(model(fetch)))).toMatchObject({
+      _tag: 'ModelCutShort',
+      reason: 'content_filter',
+    })
   })
 
   test('retries a transient status before the stream starts', async () => {
@@ -221,14 +267,18 @@ describe('openResponsesModel', () => {
     )
     const exit = await run(model(fetch, { retries: 2 }))
     expect(calls).toHaveLength(3)
-    expect(failureOf(exit)).toEqual(new ModelFailed({ message: 'slow down (HTTP 429, rate)' }))
+    expect(failureOf(exit)).toEqual(
+      new ModelFailed({ message: 'slow down', status: 429, code: 'rate', retryable: true }),
+    )
   })
 
   test('does not retry a refusal', async () => {
     const { fetch, calls } = fakeFetch([() => new Response('bad body', { status: 400 })])
     const exit = await run(model(fetch))
     expect(calls).toHaveLength(1)
-    expect(failureOf(exit)).toEqual(new ModelFailed({ message: 'bad body (HTTP 400)' }))
+    expect(failureOf(exit)).toEqual(
+      new ModelFailed({ message: 'bad body', status: 400, retryable: false }),
+    )
   })
 
   test('refuses a tool name the specification forbids, without calling the service', async () => {
@@ -253,7 +303,9 @@ describe('openResponsesModel', () => {
         ]),
     ])
     const exit = await run(model(fetch))
-    expect(failureOf(exit)).toEqual(new ModelFailed({ message: 'it broke (server_error)' }))
+    expect(failureOf(exit)).toEqual(
+      new ModelFailed({ message: 'it broke', code: 'server_error', retryable: true }),
+    )
   })
 
   test('fails when the stream ends without a final response', async () => {
@@ -262,7 +314,10 @@ describe('openResponsesModel', () => {
     ])
     const exit = await run(model(fetch))
     expect(failureOf(exit)).toEqual(
-      new ModelFailed({ message: 'The model stream stopped without a final response.' }),
+      new ModelFailed({
+        message: 'The model stream stopped without a final response.',
+        retryable: true,
+      }),
     )
   })
 
@@ -326,11 +381,6 @@ describe('openResponsesModel inside the harness', () => {
   })
 })
 
-test('transient statuses', () => {
-  expect([408, 409, 429, 500, 503].every(isRetryableStatus)).toBe(true)
-  expect([400, 401, 403, 404, 422].some(isRetryableStatus)).toBe(false)
-})
-
 /** A provider that streams deltas without end, until the request is cancelled. */
 const endless = () => {
   const delta = new TextEncoder().encode(
@@ -348,7 +398,11 @@ runSuite(
         streamResponse([
           { type: 'response.output_text.delta', delta: 'Hel' },
           { type: 'response.output_text.delta', delta: 'lo.' },
-          completed([message('Hello.')]),
+          completed([message('Hello.')], {
+            input_tokens: 12,
+            output_tokens: 3,
+            input_tokens_details: { cached_tokens: 5, cache_write_tokens: 2 },
+          }),
         ]),
       tool_call: () =>
         streamResponse([
@@ -357,6 +411,16 @@ runSuite(
           ]),
         ]),
       failure: () => new Response('{"error":{"message":"Bad request."}}', { status: 400 }),
+      cut_short: () =>
+        streamResponse([
+          {
+            type: 'response.incomplete',
+            response: {
+              incomplete_details: { reason: 'max_output_tokens' },
+              output: [{ type: 'function_call', call_id: 'k1', name: 'echo', arguments: '{"te' }],
+            },
+          },
+        ]),
       endless,
     }[scenario]
     return model(fakeFetch([answer]).fetch)

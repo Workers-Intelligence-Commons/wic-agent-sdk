@@ -24,7 +24,7 @@ import {
 } from './failures.ts'
 import { closestReasoning, compactionThreshold } from './fit.ts'
 import { deterministicUuid } from './ids.ts'
-import type { FreeText, Item, Part, ToolMode } from './journal.ts'
+import type { FreeText, Item, ModelUsage, Part, ToolMode } from './journal.ts'
 import { Journal, Model, type ModelRequest, Permissions, type ToolRun, Tools } from './ports.ts'
 import { type CallState, extend, replay, type State } from './state.ts'
 import {
@@ -140,24 +140,29 @@ export const run = (
 
     /**
      * Streams one response, passing its deltas on when `deltas`; a failure is reported, then
-     * returned as text.
+     * returned as text. The usage the model reported comes with either, even after a failure.
      */
     function callModel(request: ModelRequest, deltas: boolean) {
       const parts: AssistantPart[] = []
+      let usage: ModelUsage | undefined
       return model.stream(request).pipe(
-        Stream.runForEach((event) =>
-          event.type === 'part'
-            ? Effect.sync(() => void parts.push(event.part))
-            : deltas
-              ? emit(event)
-              : Effect.void,
-        ),
+        Stream.runForEach((event) => {
+          switch (event.type) {
+            case 'part':
+              return Effect.sync(() => void parts.push(event.part))
+            case 'usage':
+              return Effect.sync(() => void (usage = event.usage))
+            default:
+              return deltas ? emit(event) : Effect.void
+          }
+        }),
         Effect.as<{ parts: AssistantPart[] } | { failure: string }>({ parts }),
         Effect.catch((failure: ModelFailure) =>
           emit({ type: 'port_failure', failure }).pipe(
             Effect.as({ failure: describeFailure(failure) }),
           ),
         ),
+        Effect.map((answer) => ({ ...answer, usage })),
       )
     }
 
@@ -306,12 +311,13 @@ export const run = (
               : summary.trim() === ''
                 ? 'the summary of the past came back without text'
                 : undefined
+          const usage = answer.usage
           yield* write(
             record(
               state,
               failure !== undefined
-                ? { type: 'model_failed', error: failure, at }
-                : { type: 'summary', from: step.from, to: step.to, summary, at },
+                ? { type: 'model_failed', error: failure, usage, at }
+                : { type: 'summary', from: step.from, to: step.to, summary, usage, at },
             ),
           )
           break
@@ -330,7 +336,14 @@ export const run = (
             true,
           )
           if ('failure' in answer) {
-            yield* write(record(state, { type: 'model_failed', error: answer.failure, at }))
+            yield* write(
+              record(state, {
+                type: 'model_failed',
+                error: answer.failure,
+                usage: answer.usage,
+                at,
+              }),
+            )
             break
           }
           const asksCallTool = answer.parts.some(
@@ -349,7 +362,11 @@ export const run = (
                   )
               : undefined
           yield* write(
-            record(state, { type: 'model_response', parts: answer.parts, specs, at }, limits),
+            record(
+              state,
+              { type: 'model_response', parts: answer.parts, specs, usage: answer.usage, at },
+              limits,
+            ),
           )
           break
         }

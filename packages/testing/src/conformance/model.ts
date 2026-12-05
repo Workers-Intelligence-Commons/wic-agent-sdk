@@ -6,6 +6,7 @@ import {
   type ModelEvent,
   type ModelPort,
   type ModelRequest,
+  type ModelUsage,
   REASONING_LEVELS,
 } from '@workers-intelligence-commons/harness'
 import { Effect, Stream } from 'effect'
@@ -15,13 +16,23 @@ import { check, checkEqual, type ConformanceSuite } from './suite.ts'
 
 /**
  * What the fake provider behind the adapter does with any request:
- * - `text`: answers the text `Hello.`, streamed in any number of pieces;
+ * - `text`: answers the text `Hello.`, streamed in any number of pieces, and counts the tokens of
+ *   the response as `CONFORMANCE_USAGE`: 12 input tokens, of which 5 read from its cache and 2
+ *   written to it, and 3 output tokens;
  * - `tool_call`: calls the tool `echo` with the input `{ "text": "hi" }` and the call identifier
  *   `k1`;
- * - `failure`: refuses the request, as a provider does on an error status;
+ * - `failure`: refuses the request as invalid, as a provider does with HTTP status 400;
+ * - `cut_short`: starts the call to `echo` of `tool_call`, then stops at its output token limit
+ *   before the call's input is complete;
  * - `endless`: streams text without end, until the request is cancelled.
  */
-export type ModelScenario = 'text' | 'tool_call' | 'failure' | 'endless'
+export type ModelScenario = 'text' | 'tool_call' | 'failure' | 'cut_short' | 'endless'
+
+/**
+ * The tokens of the `text` scenario, as the harness counts them: `input` leaves out the 5 tokens
+ * read from the cache and the 2 written to it.
+ */
+export const CONFORMANCE_USAGE: ModelUsage = { input: 5, output: 3, cacheRead: 5, cacheWrite: 2 }
 
 /** The request every case sends: one message, and the `echo` tool. */
 export const conformanceRequest: ModelRequest = {
@@ -54,6 +65,17 @@ export const conformanceRequest: ModelRequest = {
 const STOP_WITHIN_MS = 5000
 
 const collect = (model: ModelPort) => outcome(Stream.runCollect(model.stream(conformanceRequest)))
+
+/** The stream's outcome, with the events it sent before it ended or failed. */
+async function collectAll(model: ModelPort) {
+  const events: ModelEvent[] = []
+  const result = await outcome(
+    Stream.runForEach(model.stream(conformanceRequest), (event) =>
+      Effect.sync(() => void events.push(event)),
+    ),
+  )
+  return { result, events }
+}
 
 const partsOf = (events: readonly ModelEvent[]): AssistantPart[] =>
   events.flatMap((e) => (e.type === 'part' ? [e.part] : []))
@@ -103,6 +125,15 @@ export function modelConformance(
         },
       },
       {
+        name: 'reports the tokens of its response once',
+        run: async () => {
+          const result = await collect(make('text'))
+          check(result.ok, `the stream failed: ${JSON.stringify(result)}`)
+          const usages = [...result.value].flatMap((e) => (e.type === 'usage' ? [e.usage] : []))
+          checkEqual(usages, [CONFORMANCE_USAGE], 'one usage event with the provider’s counts')
+        },
+      },
+      {
         name: 'returns a tool call with its identifier, its tool and its input',
         run: async () => {
           const result = await collect(make('tool_call'))
@@ -121,6 +152,27 @@ export function modelConformance(
           check(
             !result.ok && result.failure._tag === 'ModelFailed',
             `expected a ModelFailed failure: ${JSON.stringify(result)}`,
+          )
+          check(
+            !result.ok && result.failure._tag === 'ModelFailed' && !result.failure.retryable,
+            'an invalid request is not retryable',
+          )
+        },
+      },
+      {
+        name: 'fails with ModelCutShort at the output limit, and sends no truncated call',
+        run: async () => {
+          const { result, events } = await collectAll(make('cut_short'))
+          check(
+            !result.ok &&
+              result.failure._tag === 'ModelCutShort' &&
+              result.failure.reason === 'output_limit',
+            `expected a ModelCutShort failure for the output limit: ${JSON.stringify(result)}`,
+          )
+          checkEqual(
+            partsOf(events).filter((p) => p.type === 'tool_call'),
+            [],
+            'no tool call',
           )
         },
       },

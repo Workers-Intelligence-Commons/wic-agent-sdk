@@ -18,10 +18,11 @@ export type ModelItem =
 
 export type ViewEntry = ModelItem | Summary
 
-// Meta belongs to the application and never reaches the model.
-function withoutMeta<T extends Item>(item: T): T {
-  if (!('meta' in item)) return item
-  const { meta: _, ...rest } = item
+// Meta belongs to the application, and usage is a record of what a response cost: neither reaches
+// the model.
+function seenByModel<T extends Item>(item: T): T {
+  if (!('meta' in item) && !('usage' in item)) return item
+  const { meta: _, usage: _usage, ...rest } = item as T & { usage?: unknown }
   return rest as T
 }
 
@@ -59,9 +60,9 @@ export function modelItems(items: readonly Item[]): ModelItem[] {
     if (!isModelItem(item) || item.kind === 'tool_result') continue
     if (item.kind === 'tool_call') {
       const result = results.get(item.callId)
-      if (result) pending.push(withoutMeta(result))
+      if (result) pending.push(seenByModel(result))
     }
-    out.push(withoutMeta(item))
+    out.push(seenByModel(item))
   }
   out.push(...pending)
   return out

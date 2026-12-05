@@ -128,6 +128,12 @@ Compaction is the only deliberate break of the cache, so the harness compacts ra
 
 A test checks this rule: in every conversation, request n + 1 starts with request n, except right after a compaction.
 
+### Model responses
+
+A model adapter streams a response and reports the tokens the provider counted for it: input, output, cache read and cache write. Every adapter reports them, and the harness writes them into the journal with the response, so an application reads what a conversation cost from its journal alone.
+
+A model failure is structured. It carries the provider's status and error code when the provider gives them, and says whether the same request may succeed later, so the application tells a rate limit from a bad request without reading a message. A response that the provider cut short, at its output token limit or by a content filter, is a failure of its own and never a normal end. None of its parts reaches the harness, so a truncated tool call never runs.
+
 ### Compaction and context size
 
 The harness knows the context size of the model it calls, from the model port, and compacts before the request exceeds it. A turn that alone exceeds the context, with nothing before it left to summarize, ends with the context exceeded final state, and the application decides what follows, for example an interruption or a larger model. Compaction changes what is sent to the model but never deletes from the journal. An agent can therefore look back at what came before a compaction, through a tool the application provides that reads the journal.

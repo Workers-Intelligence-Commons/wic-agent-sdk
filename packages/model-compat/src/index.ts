@@ -3,6 +3,7 @@
 // stream starts, reading the stream, and cancellation.
 
 import {
+  ModelCutShort,
   type ModelEvent,
   ModelFailed,
   type ModelPort,
@@ -12,13 +13,11 @@ import {
 import {
   createOpenResponsesDecoder,
   createSseDecoder,
-  type ModelUsage,
+  isRetryableStatus,
   type RequestOptions,
   toOpenResponsesRequest,
 } from '@workers-intelligence-commons/harness/codecs'
 import { Data, Effect, Schedule, Stream } from 'effect'
-
-export type { ModelUsage } from '@workers-intelligence-commons/harness/codecs'
 
 export type OpenResponsesModelOptions = {
   /** Base address of the API, for example `http://localhost:8000/v1`. */
@@ -43,18 +42,19 @@ export type OpenResponsesModelOptions = {
   retries?: number
   /** Wait before the first retry, doubled at each next one; 500 by default. */
   retryDelayMs?: number
-  /** Tokens of each response, when the service reports them, given before its stream ends. */
-  onUsage?: (usage: ModelUsage, request: ModelRequest) => void
 }
 
-/** HTTP statuses after which the same request may succeed later. */
-export const isRetryableStatus = (status: number) =>
-  status === 408 || status === 409 || status === 429 || status >= 500
+/**
+ * Error codes a failed response may carry, after which the same request may succeed later. Other
+ * codes describe the request itself.
+ */
+const RETRYABLE_CODES: ReadonlySet<string> = new Set(['server_error', 'rate_limit_exceeded'])
 
 /** A failure before the stream starts that a new attempt may cure. Never leaves this module. */
-class Transient extends Data.TaggedError('Transient')<{ message: string }> {}
+class Transient extends Data.TaggedError('Transient')<{ failure: ModelFailed }> {}
 
-async function errorMessage(response: Response): Promise<string> {
+/** The failure an error status stands for, with the message and code of its body when it has them. */
+async function statusFailure(response: Response): Promise<ModelFailed> {
   const body = await response.text().catch(() => '')
   let message = body || response.statusText || 'no detail'
   let code: string | undefined
@@ -65,8 +65,28 @@ async function errorMessage(response: Response): Promise<string> {
   } catch {
     // A body that is not JSON keeps its text as the message.
   }
-  return `${message} (HTTP ${response.status}${code ? `, ${code}` : ''})`
+  return new ModelFailed({
+    message,
+    status: response.status,
+    ...(code ? { code } : {}),
+    retryable: isRetryableStatus(response.status),
+  })
 }
+
+/** Why the service stopped a response early, as the harness names it. */
+function cutShort(reason: string): ModelCutShort {
+  const named =
+    reason === 'max_output_tokens'
+      ? 'output_limit'
+      : reason === 'content_filter'
+        ? 'content_filter'
+        : 'other'
+  return new ModelCutShort({ reason: named, message: `The response stopped early: ${reason}.` })
+}
+
+/** A failure of the stream itself, after it started. */
+const streamFailed = (message: string, retryable: boolean) =>
+  new ModelFailed({ message, retryable })
 
 export function openResponsesModel(options: OpenResponsesModelOptions): ModelPort {
   const provider = options.provider ?? 'wic-serving'
@@ -86,18 +106,20 @@ export function openResponsesModel(options: OpenResponsesModelOptions): ModelPor
           body,
           signal,
         }),
-      catch: (error) => new Transient({ message: `Model service unreachable: ${String(error)}` }),
+      catch: (error) =>
+        new Transient({
+          failure: new ModelFailed({
+            message: `Model service unreachable: ${String(error)}`,
+            retryable: true,
+          }),
+        }),
     }).pipe(
       Effect.flatMap((response) =>
         response.ok && response.body
           ? Effect.succeed(response.body)
-          : Effect.promise(() => errorMessage(response)).pipe(
-              Effect.flatMap((message) =>
-                Effect.fail(
-                  isRetryableStatus(response.status)
-                    ? new Transient({ message })
-                    : new ModelFailed({ message }),
-                ),
+          : Effect.promise(() => statusFailure(response)).pipe(
+              Effect.flatMap((failure) =>
+                Effect.fail(failure.retryable ? new Transient({ failure }) : failure),
               ),
             ),
       ),
@@ -116,22 +138,27 @@ export function openResponsesModel(options: OpenResponsesModelOptions): ModelPor
       })
       if ('_tag' in body) {
         return Effect.fail(
-          new ModelFailed({ message: `The service refuses the tool name "${body.name}".` }),
+          new ModelFailed({
+            message: `The service refuses the tool name "${body.name}".`,
+            retryable: false,
+          }),
         )
       }
       return attempt(JSON.stringify(body)).pipe(
         Effect.retry({ ...retry, while: (error) => error._tag === 'Transient' }),
-        Effect.mapError((error) =>
-          error._tag === 'Transient' ? new ModelFailed({ message: error.message }) : error,
-        ),
+        Effect.mapError((error) => (error._tag === 'Transient' ? error.failure : error)),
       )
     })
 
   /** The events of one response body. The decoders live as long as the stream of that response. */
-  const events = (request: ModelRequest, body: ReadableStream<Uint8Array>) => {
+  const events = (body: ReadableStream<Uint8Array>) => {
     const sse = createSseDecoder()
     const decoder = createOpenResponsesDecoder({ provider })
-    const decode = (text: string): Effect.Effect<ModelEvent[], ModelFailed> => {
+    /**
+     * The events of a piece of the stream. A response cut short fails without its parts, but
+     * after its usage, which the tokens it spent still count.
+     */
+    const decode = (text: string): Stream.Stream<ModelEvent, ModelFailed | ModelCutShort> => {
       const out: ModelEvent[] = []
       for (const message of sse.push(text)) {
         if (decoder.finished) break
@@ -140,38 +167,48 @@ export function openResponsesModel(options: OpenResponsesModelOptions): ModelPor
         try {
           event = JSON.parse(message.data)
         } catch {
-          return Effect.fail(
-            new ModelFailed({ message: 'The model stream sent an unreadable event.' }),
+          return Stream.fail(streamFailed('The model stream sent an unreadable event.', false))
+        }
+        const chunks = decoder.push(event)
+        const failed = chunks.find((c) => c.type === 'failed')
+        if (failed) {
+          return Stream.fail(
+            new ModelFailed({
+              message: failed.message,
+              ...(failed.code ? { code: failed.code } : {}),
+              retryable: failed.code !== null && RETRYABLE_CODES.has(failed.code),
+            }),
           )
         }
-        for (const chunk of decoder.push(event)) {
-          if (chunk.type === 'failed') {
-            const code = chunk.code ? ` (${chunk.code})` : ''
-            return Effect.fail(new ModelFailed({ message: `${chunk.message}${code}` }))
-          }
-          if (chunk.type === 'done') {
-            if (chunk.usage) options.onUsage?.(chunk.usage, request)
-          } else out.push(chunk)
+        const done = chunks.find((c) => c.type === 'done')
+        const usage: ModelEvent[] = done?.usage ? [{ type: 'usage', usage: done.usage }] : []
+        if (done?.incomplete !== undefined) {
+          return Stream.concat(
+            Stream.fromIterable([...out, ...usage]),
+            Stream.fail(cutShort(done.incomplete)),
+          )
         }
+        for (const chunk of chunks) {
+          if (chunk.type !== 'done' && chunk.type !== 'failed') out.push(chunk)
+        }
+        out.push(...usage)
       }
-      return Effect.succeed(out)
+      return Stream.fromIterable(out)
     }
     return Stream.fromReadableStream({
       evaluate: () => body,
-      onError: (error) => new ModelFailed({ message: `The model stream broke: ${String(error)}` }),
+      onError: (error) => streamFailed(`The model stream broke: ${String(error)}`, true),
     }).pipe(
       Stream.decodeText,
-      Stream.mapEffect(decode),
+      Stream.map(decode),
       // Whatever the service sends after its final event is not read.
       Stream.takeUntil(() => decoder.finished),
-      Stream.flattenIterable,
+      Stream.flatten(),
       Stream.concat(
         Stream.suspend(() =>
           decoder.finished
             ? Stream.empty
-            : Stream.fail(
-                new ModelFailed({ message: 'The model stream stopped without a final response.' }),
-              ),
+            : Stream.fail(streamFailed('The model stream stopped without a final response.', true)),
         ),
       ),
     )
@@ -180,7 +217,6 @@ export function openResponsesModel(options: OpenResponsesModelOptions): ModelPor
   return {
     contextSize: options.contextSize,
     reasoningLevels: options.reasoningLevels,
-    stream: (request) =>
-      Stream.unwrap(Effect.map(connect(request), (body) => events(request, body))),
+    stream: (request) => Stream.unwrap(Effect.map(connect(request), events)),
   }
 }

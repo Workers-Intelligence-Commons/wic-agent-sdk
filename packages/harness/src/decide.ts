@@ -6,6 +6,7 @@ import type {
   FreeText,
   Item,
   ItemBody,
+  ModelUsage,
   Part,
   PermissionAnswer,
   PresentedTool,
@@ -111,15 +112,20 @@ export type Report = (
    * In the open mode, `specs` is the tool list read for this response: the modes and input schema
    * of the tools `call_tool` reaches come from it.
    */
-  | { type: 'model_response'; parts: AssistantPart[]; specs?: readonly ToolSpec[] | undefined }
-  | { type: 'model_failed'; error: string }
+  | {
+      type: 'model_response'
+      parts: AssistantPart[]
+      specs?: readonly ToolSpec[] | undefined
+      usage?: ModelUsage | undefined
+    }
+  | { type: 'model_failed'; error: string; usage?: ModelUsage | undefined }
   | { type: 'tool_done'; callId: string; output: Part[]; isError?: boolean }
   /**
    * The tool will deliver its outcome later, as an input. `limitMs` is how long a background call
    * may run, from its tool's `backgroundLimitMs`.
    */
   | { type: 'tool_running'; callId: string; limitMs?: number }
-  | { type: 'summary'; from: string; to: string; summary: string }
+  | { type: 'summary'; from: string; to: string; summary: string; usage?: ModelUsage | undefined }
 ) & { at: string }
 
 /** What the harness waits for when a call to `send` ends. */
@@ -388,6 +394,7 @@ function responseItems(
   state: State,
   reported: readonly AssistantPart[],
   specs: readonly ToolSpec[] | undefined,
+  usage: ModelUsage | undefined,
 ) {
   const opened = state.opened
   const toolMode = opened?.toolMode ?? 'fixed'
@@ -397,12 +404,14 @@ function responseItems(
   // A response with no part is still a response: writing it ends the model's turn.
   const parts = reported.length > 0 ? reported : [{ type: 'text', text: '' } as const]
   parts.forEach((part, index) => {
-    if (part.type === 'text') w.add({ kind: 'text', text: part.text })
+    const counted = usage && index === parts.length - 1 ? { usage } : {}
+    if (part.type === 'text') w.add({ kind: 'text', text: part.text, ...counted })
     else if (part.type === 'reasoning') {
       w.add({
         kind: 'reasoning',
         ...(part.text !== undefined ? { text: part.text } : {}),
         ...(part.opaque ? { opaque: part.opaque } : {}),
+        ...counted,
       })
     } else {
       const callId =
@@ -422,6 +431,7 @@ function responseItems(
         tool: part.tool,
         input: part.input,
         mode: callMode(modes, viaCallTool ? [part.input, reached.input] : [part.input]),
+        ...counted,
       })
       const error = presented && callInputErrors(presented, part, toolMode, specs)
       if (error) rejected.push({ callId, error })
@@ -444,10 +454,14 @@ export function record(state: State, report: Report, limits: Limits = {}): Item[
       break
     }
     case 'model_response':
-      responseItems(w, state, report.parts, report.specs)
+      responseItems(w, state, report.parts, report.specs, report.usage)
       break
     case 'model_failed':
-      w.add({ kind: 'model_failed', error: report.error })
+      w.add({
+        kind: 'model_failed',
+        error: report.error,
+        ...(report.usage ? { usage: report.usage } : {}),
+      })
       break
     case 'tool_done': {
       const call = findCall(state, report.callId)
@@ -469,7 +483,13 @@ export function record(state: State, report: Report, limits: Limits = {}): Item[
       break
     }
     case 'summary':
-      w.add({ kind: 'compacted', from: report.from, to: report.to, summary: report.summary })
+      w.add({
+        kind: 'compacted',
+        from: report.from,
+        to: report.to,
+        summary: report.summary,
+        ...(report.usage ? { usage: report.usage } : {}),
+      })
       break
   }
   return w.items

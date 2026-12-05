@@ -3,6 +3,7 @@
 
 import type {
   Api,
+  AssistantMessage,
   AssistantMessageEvent,
   Model,
   Provider,
@@ -16,18 +17,18 @@ import {
 } from '@earendil-works/pi-ai'
 import {
   AdapterCrashed,
+  ModelCutShort,
   type ModelEvent,
   ModelFailed,
   type ModelPort,
   type ModelRequest,
+  type ModelUsage,
   type ReasoningLevel,
 } from '@workers-intelligence-commons/harness'
-import type { ModelUsage } from '@workers-intelligence-commons/harness/codecs'
+import { isRetryableStatus } from '@workers-intelligence-commons/harness/codecs'
 import { Effect, Stream } from 'effect'
 
 import { fromPiMessage, nativeToolLoading, toPiContext } from './context.ts'
-
-export type { ModelUsage } from '@workers-intelligence-commons/harness/codecs'
 export type { PiOpaque, Target } from './context.ts'
 export { fromPiMessage, nativeToolLoading, opaqueProvider, toPiContext } from './context.ts'
 
@@ -80,8 +81,27 @@ export type PiModelOptions = {
   /** Level when a request carries none; a request's own level comes first. */
   reasoning?: ReasoningLevel
   request?: PiRequestOptions
-  /** Tokens of each response, as pi-ai reports them, given before its stream ends. */
-  onUsage?: (usage: ModelUsage, request: ModelRequest) => void
+}
+
+/**
+ * Stop reasons, as providers name them and pi-ai passes them on, that mean a content filter or
+ * a refusal stopped the response.
+ */
+const FILTERED: ReadonlySet<string> = new Set([
+  'content_filter',
+  'refusal',
+  'sensitive',
+  'SAFETY',
+  'RECITATION',
+  'PROHIBITED_CONTENT',
+  'BLOCKLIST',
+  'SPII',
+])
+
+const usageOf = (message: AssistantMessage): ModelEvent => {
+  const { input, output, cacheRead, cacheWrite } = message.usage
+  const usage: ModelUsage = { input, output, cacheRead, cacheWrite }
+  return { type: 'usage', usage }
 }
 
 /**
@@ -103,8 +123,12 @@ export function piModel(options: PiModelOptions): ModelPort {
 
   const events = (request: ModelRequest) => {
     let finished = false
+    /** HTTP status of the provider's answer, once it came. */
+    let status: number | undefined
     const reasoning = piReasoning(model, request.reasoning ?? options.reasoning)
-    const toEvents = (event: AssistantMessageEvent): Stream.Stream<ModelEvent, ModelFailed> => {
+    const toEvents = (
+      event: AssistantMessageEvent,
+    ): Stream.Stream<ModelEvent, ModelFailed | ModelCutShort> => {
       switch (event.type) {
         case 'text_delta':
           return event.delta === ''
@@ -116,20 +140,59 @@ export function piModel(options: PiModelOptions): ModelPort {
             : Stream.succeed({ type: 'reasoning_delta', text: event.delta })
         case 'done': {
           finished = true
-          const { input, output, cacheRead, cacheWrite } = event.message.usage
-          options.onUsage?.({ input, output, cacheRead, cacheWrite }, request)
+          const usage = Stream.succeed(usageOf(event.message))
+          // A response cut at the output limit keeps none of its parts, so no truncated call
+          // reaches the harness.
+          if (event.reason === 'length') {
+            return Stream.concat(
+              usage,
+              Stream.fail(
+                new ModelCutShort({
+                  reason: 'output_limit',
+                  message: 'The response reached the output token limit.',
+                }),
+              ),
+            )
+          }
           const parts = fromPiMessage(event.message, model, request, native)
-          return Stream.fromIterable(parts.map((part): ModelEvent => ({ type: 'part', part })))
-        }
-        case 'error':
-          finished = true
-          return Stream.fail(
-            new ModelFailed({
-              message:
-                event.error.errorMessage ??
-                (event.reason === 'aborted' ? 'Model request cancelled.' : 'Provider error.'),
-            }),
+          return Stream.concat(
+            Stream.fromIterable(parts.map((part): ModelEvent => ({ type: 'part', part }))),
+            usage,
           )
+        }
+        case 'error': {
+          finished = true
+          const { errorMessage, rawStopReason } = event.error
+          const usage = Stream.succeed(usageOf(event.error))
+          if (rawStopReason !== undefined && FILTERED.has(rawStopReason)) {
+            return Stream.concat(
+              usage,
+              Stream.fail(
+                new ModelCutShort({
+                  reason: 'content_filter',
+                  message: errorMessage ?? `The provider stopped with: ${rawStopReason}.`,
+                }),
+              ),
+            )
+          }
+          const message =
+            errorMessage ??
+            (event.reason === 'aborted' ? 'Model request cancelled.' : 'Provider error.')
+          // Only a status says the same request may succeed later: pi-ai names no other cause.
+          const failed = status !== undefined && status >= 400 ? status : undefined
+          const retryable =
+            event.reason !== 'aborted' && failed !== undefined && isRetryableStatus(failed)
+          return Stream.concat(
+            usage,
+            Stream.fail(
+              new ModelFailed({
+                message,
+                retryable,
+                ...(failed !== undefined ? { status: failed } : {}),
+              }),
+            ),
+          )
+        }
         default:
           return Stream.empty
       }
@@ -139,6 +202,7 @@ export function piModel(options: PiModelOptions): ModelPort {
         if (APIS_WITHOUT_FETCH.has(model.api)) {
           return yield* new ModelFailed({
             message: `The pi-ai API ${model.api} cannot send its requests through the given fetch.`,
+            retryable: false,
           })
         }
         const controller = new AbortController()
@@ -155,6 +219,9 @@ export function piModel(options: PiModelOptions): ModelPort {
                 apiKey: CREDENTIAL_PLACEHOLDER,
                 fetch: options.fetch,
                 signal: controller.signal,
+                onResponse: (response) => {
+                  status = response.status
+                },
                 ...(reasoning ? { reasoning } : {}),
               },
             ),
@@ -172,6 +239,7 @@ export function piModel(options: PiModelOptions): ModelPort {
                 : Stream.fail(
                     new ModelFailed({
                       message: 'The model stream stopped without a final response.',
+                      retryable: true,
                     }),
                   ),
             ),

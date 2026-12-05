@@ -11,6 +11,7 @@ import {
   JournalConflict,
   JournalFailed,
   type JournalFailure,
+  ModelCutShort,
   ModelFailed,
   PermissionsFailed,
   type PortName,
@@ -183,7 +184,10 @@ function toFailure<F extends Failure>(
 export type PromiseModel = {
   contextSize: number
   reasoningLevels: ModelPort['reasoningLevels']
-  /** Rejecting with a `ModelFailed` reports a known failure; any other throw is a crash. */
+  /**
+   * Rejecting with a `ModelFailed` or a `ModelCutShort` reports a known failure; any other throw
+   * is a crash.
+   */
   stream: (request: ModelRequest, signal: AbortSignal) => AsyncIterable<ModelEvent>
 }
 
@@ -204,6 +208,11 @@ export type ToolsAdapter = Either<PromiseTools, ToolsPort>
 export type PermissionsAdapter = Either<PromisePermissions, PermissionsPort>
 export type JournalAdapter = Either<PromiseJournal, JournalPort>
 
+const MODEL_FAILURES: Record<string, FailureClass<ModelFailed | ModelCutShort>> = {
+  ModelFailed,
+  ModelCutShort,
+}
+
 /** Wraps a promise-based model adapter; an Effect one is returned as it is. */
 export function modelFromPromise(adapter: ModelAdapter): ModelPort {
   return {
@@ -216,11 +225,11 @@ export function modelFromPromise(adapter: ModelAdapter): ModelPort {
           yield* Effect.addFinalizer(() => Effect.sync(() => controller.abort()))
           const events = yield* Effect.try({
             try: () => adapter.stream(request, controller.signal),
-            catch: (error) => toFailure('model', { ModelFailed }, error),
+            catch: (error) => toFailure('model', MODEL_FAILURES, error),
           })
           if (Stream.isStream(events)) return events as ReturnType<ModelPort['stream']>
           return Stream.fromAsyncIterable(events as AsyncIterable<ModelEvent>, (error) =>
-            toFailure('model', { ModelFailed }, error),
+            toFailure('model', MODEL_FAILURES, error),
           )
         }),
       ),

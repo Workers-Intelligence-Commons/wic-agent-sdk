@@ -59,6 +59,8 @@ export function loremModel(kind: LoremModel, options: LoremOptions = {}): ModelP
       }
       signal.throwIfAborted()
       for (const part of parts) yield { type: 'part', part }
+      // No provider counted anything.
+      yield { type: 'usage', usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } }
     },
   })
 }

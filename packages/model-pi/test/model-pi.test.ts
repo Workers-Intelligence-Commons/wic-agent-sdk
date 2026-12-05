@@ -20,7 +20,11 @@ import {
   type ViewEntry,
 } from '@workers-intelligence-commons/harness'
 import { describe, expect, test } from 'bun:test'
-import { modelConformance, runSuite } from '@workers-intelligence-commons/testing'
+import {
+  CONFORMANCE_USAGE,
+  modelConformance,
+  runSuite,
+} from '@workers-intelligence-commons/testing'
 import { Effect, Stream } from 'effect'
 
 import {
@@ -104,8 +108,42 @@ describe('streaming through pi-ai', () => {
     const exit = await Effect.runPromise(
       Effect.flip(Stream.runCollect(model.stream(request([message('Hi')])))),
     )
-    expect(exit).toBeInstanceOf(ModelFailed)
-    expect((exit as ModelFailed).message).toBe('Overloaded.')
+    expect(exit).toEqual(new ModelFailed({ message: 'Overloaded.', retryable: false }))
+  })
+
+  test('a response cut at the output limit fails after its usage, without its truncated call', async () => {
+    const handle = fauxProvider()
+    handle.setResponses([
+      fauxAssistantMessage([fauxText('Writing'), fauxToolCall('echo', { te: 1 }, { id: 'k1' })], {
+        stopReason: 'length',
+      }),
+    ])
+    const model = piModel({ provider: handle.provider, model: handle.getModel(), fetch: noFetch })
+    const events: ModelEvent[] = []
+    const failure = await Effect.runPromise(
+      Effect.flip(
+        Stream.runForEach(model.stream(request([message('Hi')])), (e) =>
+          Effect.sync(() => void events.push(e)),
+        ),
+      ),
+    )
+    expect(failure).toMatchObject({ _tag: 'ModelCutShort', reason: 'output_limit' })
+    expect(events.some((e) => e.type === 'part')).toBe(false)
+    expect(events.filter((e) => e.type === 'usage')).toHaveLength(1)
+  })
+
+  test('a response a content filter stopped fails with that reason', async () => {
+    const handle = fauxProvider()
+    const stopped = fauxAssistantMessage('', {
+      stopReason: 'error',
+      errorMessage: 'Provider finish_reason: content_filter',
+    })
+    handle.setResponses([{ ...stopped, rawStopReason: 'content_filter' }])
+    const model = piModel({ provider: handle.provider, model: handle.getModel(), fetch: noFetch })
+    const failure = await Effect.runPromise(
+      Effect.flip(Stream.runCollect(model.stream(request([message('Hi')])))),
+    )
+    expect(failure).toMatchObject({ _tag: 'ModelCutShort', reason: 'content_filter' })
   })
 
   test('states the context size and the reasoning levels of the model', () => {
@@ -354,12 +392,37 @@ describe('on the Anthropic API', () => {
     expect(events.filter((e) => e.type === 'part')).toEqual([
       { type: 'part', part: { type: 'text', text: 'Sunny.' } },
     ])
+    expect(events.filter((e) => e.type === 'usage')).toEqual([
+      { type: 'usage', usage: { input: 10, output: 3, cacheRead: 0, cacheWrite: 0 } },
+    ])
     const [request0] = sent
     expect(request0?.headers.get('x-api-key')).toBe(CREDENTIAL_PLACEHOLDER)
     expect(request0?.body.tools.map((t) => t.name)).toContain(SEARCH_TOOL.name)
     expect(JSON.stringify(request0?.body.messages)).toContain('tool_addition')
   })
 })
+
+/**
+ * The faux provider estimates the tokens of each response; this one reports the counts of the
+ * conformance scenario instead, as a real provider reports its own.
+ */
+function counting(provider: ReturnType<typeof fauxProvider>['provider']) {
+  const { input, output, cacheRead, cacheWrite } = CONFORMANCE_USAGE
+  const usage = { input, output, cacheRead, cacheWrite, totalTokens: 15 }
+  return {
+    streamSimple: ((...args: Parameters<typeof provider.streamSimple>) =>
+      (async function* () {
+        for await (const event of provider.streamSimple(...args)) {
+          yield event.type === 'done'
+            ? {
+                ...event,
+                message: { ...event.message, usage: { ...event.message.usage, ...usage } },
+              }
+            : event
+        }
+      })()) as unknown as typeof provider.streamSimple,
+  }
+}
 
 runSuite(
   modelConformance('piModel', (scenario) => {
@@ -372,10 +435,14 @@ runSuite(
           stopReason: 'toolUse',
         }),
         failure: fauxAssistantMessage('', { stopReason: 'error', errorMessage: 'Bad request.' }),
+        cut_short: fauxAssistantMessage([fauxToolCall('echo', { te: 1 }, { id: 'k1' })], {
+          stopReason: 'length',
+        }),
         endless: fauxAssistantMessage([fauxText('word '.repeat(100_000))]),
       }[scenario],
     ])
-    return piModel({ provider: handle.provider, model: handle.getModel(), fetch: noFetch })
+    const provider = scenario === 'text' ? counting(handle.provider) : handle.provider
+    return piModel({ provider, model: handle.getModel(), fetch: noFetch })
   }),
   { describe, test },
 )

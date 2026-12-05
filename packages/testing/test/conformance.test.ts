@@ -13,6 +13,7 @@ import {
 import { rulesPermissions } from '@workers-intelligence-commons/harness/permissions'
 import {
   callTool,
+  CONFORMANCE_USAGE,
   type ConformanceSuite,
   echoTool,
   fakePermissions,
@@ -31,11 +32,13 @@ import { Effect } from 'effect'
 function scenarioModel(scenario: ModelScenario): ModelPort {
   switch (scenario) {
     case 'text':
-      return scriptedModel(() => reply('Hello.'))
+      return scriptedModel(() => reply('Hello.'), { usage: () => CONFORMANCE_USAGE })
     case 'tool_call':
       return scriptedModel(() => callTool('k1', 'echo', { text: 'hi' }))
     case 'failure':
       return scriptedModel(() => ({ error: 'refused' }))
+    case 'cut_short':
+      return scriptedModel(() => ({ cutShort: 'output_limit' }))
     case 'endless':
       return modelFromPromise({
         contextSize: 1000,
@@ -132,8 +135,15 @@ const mismatchedModel = (scenario: ModelScenario): ModelPort =>
         async *stream() {
           yield { type: 'text_delta', text: 'Hi' }
           yield { type: 'part', part: { type: 'text', text: 'Hello.' } }
+          yield { type: 'usage', usage: CONFORMANCE_USAGE }
         },
       })
+    : scenarioModel(scenario)
+
+/** Hands back the call it was cutting, as if the response had ended normally. */
+const truncatingModel = (scenario: ModelScenario): ModelPort =>
+  scenario === 'cut_short'
+    ? scriptedModel(() => callTool('k1', 'echo', { text: 'h' }))
     : scenarioModel(scenario)
 
 /** Denies with a blank reason. */
@@ -156,6 +166,12 @@ describe('the suites reject broken implementations', () => {
   test('a model whose deltas do not match its text', async () => {
     expect(await failing(modelConformance('broken', mismatchedModel))).toEqual([
       'streams the text in deltas, then sends it whole as a part',
+    ])
+  })
+
+  test('a model that hands back a truncated call as a finished response', async () => {
+    expect(await failing(modelConformance('broken', truncatingModel))).toEqual([
+      'fails with ModelCutShort at the output limit, and sends no truncated call',
     ])
   })
 

@@ -14,8 +14,27 @@ export class AdapterCrashed extends Data.TaggedError('AdapterCrashed')<{
   cause: unknown
 }> {}
 
-/** The model could not answer, for example because its provider refused or was unreachable. */
-export class ModelFailed extends Data.TaggedError('ModelFailed')<{ message: string }> {}
+/**
+ * The model could not answer, for example because its provider refused or was unreachable.
+ * `status` is the provider's HTTP status and `code` its error code, when it gave them.
+ * `retryable` says whether the same request may succeed later, as after a rate limit or an
+ * outage.
+ */
+export class ModelFailed extends Data.TaggedError('ModelFailed')<{
+  message: string
+  retryable: boolean
+  status?: number
+  code?: string
+}> {}
+
+/**
+ * The provider stopped the response before its end: at the output token limit, by a content
+ * filter, or for another reason it named. None of the response's parts is kept.
+ */
+export class ModelCutShort extends Data.TaggedError('ModelCutShort')<{
+  reason: 'output_limit' | 'content_filter' | 'other'
+  message: string
+}> {}
 
 /** A tool could not be listed or run. A tool that runs and reports an error returns `isError`. */
 export class ToolFailed extends Data.TaggedError('ToolFailed')<{ message: string }> {}
@@ -36,7 +55,7 @@ export class UnknownCall extends Data.TaggedError('UnknownCall')<{ callId: strin
 /** An input the harness cannot take, such as one whose time is not a date; nothing is written. */
 export class InvalidInput extends Data.TaggedError('InvalidInput')<{ message: string }> {}
 
-export type ModelFailure = ModelFailed | AdapterCrashed
+export type ModelFailure = ModelFailed | ModelCutShort | AdapterCrashed
 export type ToolFailure = ToolFailed | AdapterCrashed
 export type PermissionsFailure = PermissionsFailed | AdapterCrashed
 export type JournalFailure = JournalConflict | JournalFailed | AdapterCrashed

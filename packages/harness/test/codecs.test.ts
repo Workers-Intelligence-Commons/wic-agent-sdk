@@ -4,6 +4,7 @@ import type { ModelRequest, ViewEntry } from '@workers-intelligence-commons/harn
 import {
   createOpenResponsesDecoder,
   createSseDecoder,
+  isRetryableStatus,
   toOpenResponsesRequest,
   toTranscript,
 } from '@workers-intelligence-commons/harness/codecs'
@@ -233,4 +234,9 @@ describe('Open Responses stream', () => {
     expect(s.push(': ping\r\nevent: a\r\ndata: 1\r\ndata: 2\r')).toEqual([])
     expect(s.push('\n\r\n')).toEqual([{ event: 'a', data: '1\n2' }])
   })
+})
+
+test('the statuses after which a request may succeed later', () => {
+  expect([408, 409, 429, 500, 503].every(isRetryableStatus)).toBe(true)
+  expect([400, 401, 403, 404, 422].some(isRetryableStatus)).toBe(false)
 })

@@ -10,6 +10,12 @@ export type Part =
 export type Meta = Record<string, unknown>
 
 /**
+ * Tokens of one model response, as the provider counts them. `input` excludes the cached tokens,
+ * which `cacheRead` and `cacheWrite` count apart.
+ */
+export type ModelUsage = { input: number; output: number; cacheRead: number; cacheWrite: number }
+
+/**
  * How much the model reasons before it answers, chosen with each message from the person. Each
  * adapter maps it to what its provider accepts; `off` asks for no reasoning.
  */
@@ -104,9 +110,25 @@ export type ItemBody =
   /** With `defer`, the context waits for the next model call instead of starting a turn. */
   | { kind: 'context'; role: 'system' | 'user'; trust: Trust; parts: Part[]; defer?: true }
   | { kind: 'agent_message'; agent: string; trust: Trust; parts: Part[] }
-  | { kind: 'text'; text: string }
-  | { kind: 'reasoning'; text?: string; opaque?: { provider: string; data: unknown } }
-  | { kind: 'tool_call'; callId: string; tool: string; input: unknown; mode: CallMode }
+  /**
+   * The items of a model response. The last one of a response carries its `usage`, when the model
+   * reported it.
+   */
+  | { kind: 'text'; text: string; usage?: ModelUsage }
+  | {
+      kind: 'reasoning'
+      text?: string
+      opaque?: { provider: string; data: unknown }
+      usage?: ModelUsage
+    }
+  | {
+      kind: 'tool_call'
+      callId: string
+      tool: string
+      input: unknown
+      mode: CallMode
+      usage?: ModelUsage
+    }
   | ({ kind: 'permission'; callId: string } & PermissionAnswer)
   /**
    * The call was handed to where it runs, and its outcome arrives later as an input. `deadline` is
@@ -124,9 +146,13 @@ export type ItemBody =
   | { kind: 'interrupted' }
   /** A resume that lifted a spent model-call budget or a failed model call. */
   | { kind: 'resumed' }
-  | { kind: 'model_failed'; error: string }
-  /** Replaces the items from `from` to `to` with `summary` in what the model sees. */
-  | { kind: 'compacted'; from: string; to: string; summary: string }
+  /** `usage` counts the tokens the failed call spent, when the model reported them. */
+  | { kind: 'model_failed'; error: string; usage?: ModelUsage }
+  /**
+   * Replaces the items from `from` to `to` with `summary` in what the model sees. `usage` counts
+   * the tokens of the call that wrote the summary.
+   */
+  | { kind: 'compacted'; from: string; to: string; summary: string; usage?: ModelUsage }
 
 /** `at` is the time of the input that produced the item. */
 export type Item = { id: string; at: string; meta?: Meta } & ItemBody
