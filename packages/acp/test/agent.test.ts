@@ -8,6 +8,7 @@ import {
   type AssistantPart,
   combineTools,
   createHarness,
+  type Harness,
   type Item,
   memoryJournal,
   type ModelEvent,
@@ -15,6 +16,7 @@ import {
   modelFromPromise,
   type PermissionAnswer,
   permissionsFromPromise,
+  replay,
   type ToolSpec,
   type ToolsPort,
 } from '@workers-intelligence-commons/harness'
@@ -23,6 +25,7 @@ import { runSuite, toolsConformance } from '@workers-intelligence-commons/testin
 
 import {
   acpAgent,
+  type AcpSessions,
   type EditorCapabilities,
   editorOffers,
   type EditorRoutes,
@@ -100,6 +103,24 @@ type Setup = {
   client?: (app: acp.ClientApp) => acp.ClientApp
   capabilities?: acp.ClientCapabilities
   tools?: (editor: EditorCapabilities) => ToolsPort
+  /** Reach the harness as a client of a remote hub would, instead of in this process. */
+  remote?: boolean
+}
+
+/** A value as it comes out of the wire, after JSON. */
+const wire = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T
+
+/**
+ * A client of a hub that runs the harness elsewhere: every input and event crosses the wire as
+ * JSON, and the state is rebuilt with the harness's own `replay` from the items the hub sends.
+ */
+function hubClient(hub: Harness, journal: ReturnType<typeof memoryJournal>): AcpSessions {
+  return {
+    async *send(conversationId, input) {
+      for await (const event of hub.send(conversationId, wire(input))) yield wire(event)
+    },
+    replay: async (conversationId) => replay(wire(journal.items(conversationId))),
+  }
 }
 
 const prompt = (ctx: acp.ClientContext, t: string) =>
@@ -113,8 +134,8 @@ function setup(options: Setup) {
   let clock = Date.parse('2026-01-01T00:00:00.000Z')
   let calls = 0
   const agent = acpAgent({
-    harness: (editor) =>
-      createHarness({
+    sessions: (editor) => {
+      const harness = createHarness({
         model: modelFromPromise({
           contextSize: 100_000,
           reasoningLevels: [],
@@ -129,7 +150,9 @@ function setup(options: Setup) {
         }),
         journal,
         ...(options.freeText ? { freeText: options.freeText } : {}),
-      }),
+      })
+      return options.remote ? hubClient(harness, journal) : harness
+    },
     editorRoutes: routes,
     now: () => new Date((clock += 1000)).toISOString(),
     newConversationId: () => 'c1',
@@ -173,7 +196,42 @@ describe('a prompt', () => {
       { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Hel' } },
       { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'lo' } },
     ])
-    expect(kinds(s.items())).toEqual(['opened', 'message', 'text'])
+    expect(kinds(s.items())).toEqual(['opened', 'context', 'message', 'text'])
+  })
+
+  test('works the same over a client of a remote hub', async () => {
+    const s = setup({
+      remote: true,
+      permission: () => ({ answer: 'pending' }),
+      script: async (_r, n) =>
+        n === 0 ? parts(call('k1', 'write_text_file', { path: 'a.txt', content: 'x' })) : [],
+      client: (app) =>
+        app
+          .onRequest('session/request_permission', () => ({
+            outcome: { outcome: 'selected', optionId: 'allow' },
+          }))
+          .onRequest('fs/write_text_file', () => ({})),
+    })
+    const response = await s.run(async (ctx) => (await s.open(ctx), s.prompt(ctx, 'Write')))
+    expect(response.stopReason).toBe('end_turn')
+    expect(s.items().find((i) => i.kind === 'tool_result')).toMatchObject({
+      output: [{ type: 'text', text: 'Written: /work/a.txt' }],
+    })
+  })
+
+  test('the model learns the editor’s working folder without a model call of its own', async () => {
+    const requests: ModelRequest[] = []
+    const s = setup({ script: async (request) => (requests.push(request), parts(text('Hello'))) })
+    await s.run(async (ctx) => {
+      await s.open(ctx)
+      expect(kinds(s.items())).toEqual(['opened', 'context'])
+      expect(requests).toHaveLength(0)
+      return s.prompt(ctx, 'Hi')
+    })
+    expect(requests[0]?.view.map((e) => e.kind)).toEqual(['context', 'message'])
+    expect(requests[0]?.view[0]).toMatchObject({
+      parts: [{ type: 'text', text: "The editor's working folder is /work." }],
+    })
   })
 
   test('shows a text the model did not stream', async () => {
@@ -363,7 +421,7 @@ describe('cancel', () => {
       return pending
     })
     expect(response.stopReason).toBe('cancelled')
-    expect(kinds(s.items())).toEqual(['opened', 'message', 'interrupted'])
+    expect(kinds(s.items())).toEqual(['opened', 'context', 'message', 'interrupted'])
   })
 
   test('a cancelled permission request interrupts the waiting call', async () => {
@@ -392,6 +450,14 @@ describe('load', () => {
       { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'Hi' } },
       { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Hello' } },
     ])
+    // The same folder is not told twice; another one is.
+    expect(s.items().filter((i) => i.kind === 'context')).toHaveLength(1)
+    await s.run((ctx) =>
+      ctx.request('session/load', { sessionId: 'c1', cwd: '/elsewhere', mcpServers: [] }),
+    )
+    expect(s.items().findLast((i) => i.kind === 'context')).toMatchObject({
+      parts: [{ type: 'text', text: "The editor's working folder is /elsewhere." }],
+    })
   })
 
   test('an unknown conversation is not found', async () => {

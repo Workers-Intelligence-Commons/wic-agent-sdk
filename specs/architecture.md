@@ -172,19 +172,23 @@ The packages sit on tiers. A package of a lower tier never depends on one of a h
 
 The SDK is published under the Apache-2.0 license.
 
-| Package                     | Role                                                                                                                                |
-| --------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
-| **Harness**                 |                                                                                                                                     |
-| `harness`                   | The agent work: decision, `send`, `replay`, permissions, MCP, skills, codecs, `say`.                                                |
-| `model-pi`                  | Model adapter for hosted providers, on the pi-ai library, with their native mechanisms.                                             |
-| `model-compat`              | Model adapter for Open Responses services, such as wic-serving.                                                                     |
-| `question-tools`            | The `ask_user` tool, which asks the person a question.                                                                              |
-| `testing`                   | Fake models, fake tools, and conformance tests for every port. It uses only the public API of `harness`.                            |
-| **Default implementations** |                                                                                                                                     |
-| `lineage`                   | The supervision tree: tools to create, stop, message and ask a conversation, its permission rules and its budget.                   |
-| `acp`                       | Exposes any harness as an ACP agent that an editor launches. Built directly on the harness; the editor side is left to each editor. |
+| Package                     | Role                                                                                                                             |
+| --------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
+| **Harness**                 |                                                                                                                                  |
+| `harness`                   | The agent work: decision, `send`, `replay`, permissions, MCP, skills, codecs, `say`.                                             |
+| `model-pi`                  | Model adapter for hosted providers, on the pi-ai library, with their native mechanisms.                                          |
+| `model-compat`              | Model adapter for Open Responses services, such as wic-serving.                                                                  |
+| `question-tools`            | The `ask_user` tool, which asks the person a question.                                                                           |
+| `testing`                   | Fake models, fake tools, and conformance tests for every port. It uses only the public API of `harness`.                         |
+| **Default implementations** |                                                                                                                                  |
+| `lineage`                   | The supervision tree: tools to create, stop, message and ask a conversation, its permission rules and its budget.                |
+| `acp`                       | Exposes any source of sessions, a harness in the same process or a remote hub's client, as an ACP agent that an editor launches. |
 
 The SDK ships no tool that acts on a machine, such as files or a terminal. A harness built with the SDK acts on the world only through the tools the application gives it.
+
+### ACP
+
+The `acp` package ships no tool either. The application names which of its own tools the editor carries out, and `acp` routes their calls to the editor's file and terminal methods: for the length of a session, the editor is one more machine the application's tools act on. `acp` reaches the conversations through a small interface, which sends an input and rebuilds a conversation's state, so a harness in the same process and a client of a remote hub both fit behind it. It tells the model the editor's working folder through context that waits for the next model call.
 
 ### Lineage
 

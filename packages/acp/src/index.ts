@@ -1,7 +1,8 @@
-// Exposes any harness as an ACP agent that an editor launches. This entry point uses only
-// web-standard APIs; `./node` connects the agent to standard input and output.
+// Exposes any harness, in this process or behind a remote hub, as an ACP agent that an editor
+// launches. This entry point uses only web-standard APIs; `./node` connects the agent to standard
+// input and output.
 
-export type { AcpAgentOptions } from './agent.ts'
+export type { AcpAgentOptions, AcpSessions } from './agent.ts'
 export { acpAgent, capabilitiesOf, EDITOR_DECIDER } from './agent.ts'
 export type {
   EditorCall,

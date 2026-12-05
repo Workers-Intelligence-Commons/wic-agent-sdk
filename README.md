@@ -14,7 +14,7 @@ All packages are published under the `@workers-intelligence-commons` scope.
 | `question-tools` | The `ask_user` tool, which asks the person a question.                                                                                |
 | `testing`        | Fake models, fake tools, and conformance tests for every port.                                                                        |
 | `lineage`        | A supervision tree of conversations: tools to create, stop, message and ask a conversation, with its permission rules and its budget. |
-| `acp`            | Exposes a harness as an ACP agent that an editor launches.                                                                            |
+| `acp`            | Exposes a harness, in the same process or behind a remote hub, as an ACP agent that an editor launches.                               |
 
 The design is in [specs/architecture.md](specs/architecture.md).
 
