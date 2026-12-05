@@ -1,0 +1,109 @@
+// The ports through which the harness reaches the world. Each one is an Effect service; an
+// application provides its adapters when it creates the harness.
+
+import { Context, type Effect, type Stream } from 'effect'
+
+import type { AssistantPart } from './decide.ts'
+import type { JournalFailure, ModelFailure, PermissionsFailure, ToolFailure } from './failures.ts'
+import type {
+  CallMode,
+  Item,
+  Meta,
+  Part,
+  PermissionAnswer,
+  PresentedTool,
+  ReasoningLevel,
+  Trust,
+} from './journal.ts'
+import type { ToolAnnotations, ToolSpec } from './tools.ts'
+import type { ViewEntry } from './view.ts'
+
+export type ModelRequest = {
+  conversationId: string
+  instructions: string
+  /** The same list for the whole conversation, so the provider's prompt cache holds. */
+  tools: readonly PresentedTool[]
+  view: readonly ViewEntry[]
+  /** One of the levels the model states, or none when the person chose none. */
+  reasoning?: ReasoningLevel
+}
+
+/**
+ * What a model streams. Deltas reach the application as they come; the response is made of the
+ * `part` events alone, so an adapter sends each part whole once it is complete.
+ */
+export type ModelEvent =
+  | { type: 'text_delta'; text: string }
+  | { type: 'reasoning_delta'; text: string }
+  | { type: 'part'; part: AssistantPart }
+
+export type ModelPort = {
+  /** Tokens the model accepts in one request; the harness compacts before a request exceeds it. */
+  readonly contextSize: number
+  /** Levels the model accepts; a level chosen by the person maps to the closest one. */
+  readonly reasoningLevels: readonly ReasoningLevel[]
+  readonly stream: (request: ModelRequest) => Stream.Stream<ModelEvent, ModelFailure>
+}
+
+export type ToolRequest = {
+  conversationId: string
+  callId: string
+  tool: string
+  input: unknown
+  mode: CallMode
+  /** Time of the input being handled. */
+  at: string
+}
+
+/** `running`: the outcome arrives later, as an input to `send`. */
+export type ToolRun = { type: 'done'; output: Part[]; isError?: boolean } | { type: 'running' }
+
+export type ToolsPort = {
+  /**
+   * The tools the conversation can reach. With a fixed tool list, the list read when the
+   * conversation opens is the one presented for its whole life.
+   */
+  readonly list: (conversationId: string) => Effect.Effect<readonly ToolSpec[], ToolFailure>
+  readonly run: (request: ToolRequest) => Effect.Effect<ToolRun, ToolFailure>
+}
+
+export type PermissionRequest = {
+  conversationId: string
+  callId: string
+  /** For a call through `call_tool`, the tool it names and the input it passes. */
+  tool: string
+  input: unknown
+  mode: CallMode
+  annotations: ToolAnnotations
+  meta: Meta
+  /** Trust of what triggered the turn: a message from the person counts as `owner`. */
+  trust: Trust
+  at: string
+}
+
+export type PermissionsPort = {
+  readonly check: (
+    request: PermissionRequest,
+  ) => Effect.Effect<PermissionAnswer, PermissionsFailure>
+}
+
+export type JournalPort = {
+  /** The items of a conversation, oldest first; an unknown conversation has none. */
+  readonly read: (conversationId: string) => Effect.Effect<readonly Item[], JournalFailure>
+  /**
+   * Appends `items` only if `expectedLast` is still the identifier of the last item (`null` for an
+   * empty conversation); otherwise fails with `JournalConflict` and writes nothing.
+   */
+  readonly append: (
+    conversationId: string,
+    expectedLast: string | null,
+    items: readonly Item[],
+  ) => Effect.Effect<void, JournalFailure>
+}
+
+export class Model extends Context.Service<Model, ModelPort>()('wic/harness/Model') {}
+export class Tools extends Context.Service<Tools, ToolsPort>()('wic/harness/Tools') {}
+export class Permissions extends Context.Service<Permissions, PermissionsPort>()(
+  'wic/harness/Permissions',
+) {}
+export class Journal extends Context.Service<Journal, JournalPort>()('wic/harness/Journal') {}

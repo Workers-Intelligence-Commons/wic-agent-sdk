@@ -15,3 +15,36 @@ export type { ToolAnnotations, ToolSpec } from './tools.ts'
 export { BACKGROUND_ARGUMENT, CALL_TOOL, SAY_TOOL, SEARCH_TOOL } from './tools.ts'
 export type { ModelItem, Summary, ViewEntry } from './view.ts'
 export { journalViolations } from './violations.ts'
+export * from './failures.ts'
+export type {
+  JournalPort,
+  ModelEvent,
+  ModelPort,
+  ModelRequest,
+  PermissionRequest,
+  PermissionsPort,
+  ToolRequest,
+  ToolRun,
+  ToolsPort,
+} from './ports.ts'
+export { Journal, Model, Permissions, Tools } from './ports.ts'
+export type { HarnessConfig, HarnessEvent } from './engine.ts'
+export { replayConversation, send } from './engine.ts'
+export type {
+  Harness,
+  HarnessOptions,
+  PromiseJournal,
+  PromiseModel,
+  PromisePermissions,
+  PromiseTools,
+  SendFailed,
+} from './harness.ts'
+export {
+  createHarness,
+  fromPromise,
+  journalFromPromise,
+  modelFromPromise,
+  permissionsFromPromise,
+  toolsFromPromise,
+} from './harness.ts'
+export { memoryJournal } from './memory.ts'

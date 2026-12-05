@@ -5,5 +5,8 @@
     "correctness": "error",
     "suspicious": "error"
   },
+  "rules": {
+    "no-underscore-dangle": ["error", { "allow": ["_tag"] }]
+  },
   "ignorePatterns": ["node_modules"]
 }
