@@ -70,10 +70,11 @@ export type ToolsPort = {
    */
   readonly list: (conversationId: string) => Effect.Effect<readonly ToolSpec[], ToolFailure>
   /**
-   * Runs a call. The harness records the outcome only after `run` returns, so when that record
-   * cannot be written, for example on a journal conflict or a Worker stopped mid-call, a later
-   * `send` runs the call again under the same `callId`. A tool whose effect must not happen twice
-   * recognizes the `callId` it already ran.
+   * Runs a call, at least once. The harness records the outcome only after `run` returns, so when
+   * that record cannot be written, for example on a journal conflict or a Worker stopped mid-call,
+   * a later `send` runs the call again under the same `callId`. The `callId` is the idempotency
+   * key: a tool whose effect must not happen twice recognizes a `callId` it already ran and returns
+   * what it returned then.
    */
   readonly run: (request: ToolRequest) => Effect.Effect<ToolRun, ToolFailure>
 }

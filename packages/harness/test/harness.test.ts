@@ -16,6 +16,7 @@ import {
   type Item,
   type ItemOf,
   JournalConflict,
+  JournalFailed,
   journalFromPromise,
   journalViolations,
   memoryJournal,
@@ -411,6 +412,35 @@ describe('concurrency', () => {
 
     expect(eventsA.at(-1)).toMatchObject({ type: 'failed', failure: { _tag: 'JournalConflict' } })
     expect(kinds(journal.items('c1'))).toEqual(['opened', 'message', 'interrupted'])
+  })
+
+  test('a run whose outcome could not be written runs again under the same call identifier', async () => {
+    const inner = memoryJournal()
+    let refuseResult = true
+    const journal = {
+      ...inner,
+      append: (conversationId: string, expectedLast: string | null, items: readonly Item[]) => {
+        if (refuseResult && items.some((i) => i.kind === 'tool_result')) {
+          refuseResult = false
+          return Effect.fail(new JournalFailed({ message: 'storage down' }))
+        }
+        return inner.append(conversationId, expectedLast, items)
+      },
+    }
+    const w = world({
+      model: (_, n) => (n === 0 ? call('k1', 'echo', { text: 'a' }) : say('Done')),
+      options: { journal },
+    })
+    expect(finalOf(await w.send(hello))).toMatchObject({
+      type: 'failed',
+      failure: { _tag: 'JournalFailed' },
+    })
+    expect(finalOf(await w.send({ type: 'resume' }))).toEqual({
+      type: 'final',
+      final: { type: 'done' },
+    })
+    expect(w.runs.map((r) => r.callId)).toEqual(['k1', 'k1'])
+    expect(inner.items('c1').filter((i) => i.kind === 'tool_result')).toHaveLength(1)
   })
 })
 

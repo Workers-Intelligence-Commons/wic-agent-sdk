@@ -57,9 +57,10 @@ The inputs form a closed list:
 - a message from another agent;
 - the outcome of an earlier tool call: its result, or the decision on its pending permission;
 - an interruption;
-- a request to resume, after a wake-up or after a turn that ran out of budget.
+- a request to resume unfinished work, after a wake-up, after a turn that ran out of budget or after a failed model call. A resume starts no new work: to have an agent act on a wake-up, the application sends context;
+- a timeout, sent at or after the time of a deadline, which fails the calls that waited too long.
 
-Every input carries the current time.
+Every input carries the current time. A message, context or a message from another agent may also carry an idempotency key: given again under the same key, whatever its time, it is written once, so that a sender that retries delivers it once.
 
 The output is a stream of the items written and the text as it streams. It ends with a final state that says what the harness waits for:
 
@@ -91,6 +92,8 @@ The journal accepts a write only if the item the write names as the last one is 
 Every tool call is asynchronous, and it ends in one of two ways. An awaited call returns its result, and the agent waits for it however long it takes. A background call returns a receipt at once, the agent goes on with its turn, and the outcome arrives later as an input appended to the conversation. A tool definition declares which ways the tool supports, and when it supports both, the model chooses at each call. The application writes the tool definitions, so it decides what the model can choose.
 
 When an awaited call lasts longer than a call to `send`, the harness writes its state and ends, and the outcome resumes it as an input. That is how the harness stays without memory, and it changes nothing in how a call is reasoned about.
+
+A tool run happens at least once. The harness writes the outcome of a call after its tool returns, so when that write fails, for example on a journal conflict or a Worker stopped in the middle, a later `send` runs the call again under the same call identifier. The call identifier is the idempotency key: a tool whose effect must not happen twice recognizes a call identifier it already ran and returns what it returned then.
 
 A tool on a remote environment, a tool that an editor runs through ACP, a question to the person and a delegation to a sub-agent are all tool calls whose outcome arrives as an input, so the harness treats them the same way. The harness draws no line between tools that run on a server and tools that run on a client, and no tool talks to the person through a channel of its own.
 
@@ -134,7 +137,7 @@ The harness and its adapters never authenticate. Every adapter that reaches the 
 
 Every tool call goes through the permissions port before it runs. The port answers allow, deny with a reason, or pending. A denial goes back to the model as the result of the call, with its reason. A pending permission follows the way of its call. An awaited call waits for the decision. A background call returns a receipt that says the call waits for permission, and the decision arrives later as an input. The harness does not know who decides: the person, a rule, or the parent agent. It records where the decision came from.
 
-The port decides from the call and its context: the tool, its annotations, its metadata, its input, the conversation that calls it and the trust of what triggered the turn. The harness knows no rule. A separate package provides a default implementation built from rules, and an application can replace it.
+The port decides from the call and its context: the tool, its annotations, its metadata, its input, the conversation that calls it and the trust of what triggered the turn. The trust of a turn is that of the input that started it: a message from the person counts as the owner's, context and a message from another agent bring their own, and the outcome of a call brings the trust of whoever produced it when it names one. The decision logic knows no rule. The harness's `./permissions` entry point provides a default implementation built from rules, and an application can replace it.
 
 The harness has no notion of a conversation being running or stopped. A conversation exists for the harness only during a call to `send`. Whether a conversation is active or stopped is the application's state.
 
