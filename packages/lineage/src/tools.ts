@@ -34,18 +34,18 @@ export const LINEAGE_META = { source: 'lineage' } as const
 const conversationField = {
   type: 'string',
   description:
-    'The conversation: its identifier, or for one of your children the name you gave it.',
+    'The conversation: its identifier, or for one of your children the identifier of the create_child call that created it.',
 }
 
 export const LINEAGE_TOOL_SPECS: readonly ToolSpec[] = [
   {
     name: CREATE_CHILD,
     description:
-      'Create a child conversation and give it a task. Its result comes back as the outcome of this call. Afterwards you can reach the child by the name you gave it.',
+      'Create a child conversation and give it a task. Its result comes back as the outcome of this call. You reach the child by the identifier of this call, even while it runs in the background.',
     inputSchema: {
       type: 'object',
       properties: {
-        name: { type: 'string', description: 'A short name for the child, unique among yours.' },
+        name: { type: 'string', description: 'A short name for the child, for people to read.' },
         task: { type: 'string', description: 'What the child should do.' },
       },
       required: ['name', 'task'],
@@ -133,7 +133,7 @@ const STOPPED = (id: string) => `Conversation "${id}" was stopped before it answ
 
 const leftover = (name: string, id: string, created: boolean, reason: string) =>
   created
-    ? `The child ${name} (${id}) exists but did not get its task: ${reason} Stop it with ${STOP_CONVERSATION}, or create a child with another name.`
+    ? `The child ${name} (${id}) exists but did not get its task: ${reason} Stop it with ${STOP_CONVERSATION}, or create another child.`
     : `The child ${name} could not be created: ${reason}`
 
 function runCall(
@@ -199,10 +199,11 @@ function runCall(
       case CREATE_CHILD:
         return yield* once(
           Effect.gen(function* () {
-            const id = childIdOf(options, caller, call.name)
+            const id = childIdOf(options, caller, callId)
             const exists = (yield* port.childrenOf(caller)).includes(id)
+            // A child of this call whose task is no longer open was settled by an earlier run.
             if (exists && !(yield* alreadyAsked)) {
-              return refused(`You already have a child named ${call.name}.`)
+              return refused(`The task of ${id} is already settled.`)
             }
             const refusal = yield* openThenSpend(id)
             if (refusal) return refusal

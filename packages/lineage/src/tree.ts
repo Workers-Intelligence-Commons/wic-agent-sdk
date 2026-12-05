@@ -12,8 +12,11 @@ export type LineageOptions = {
   port: LineagePort
   /** The trust given to a message from another agent. Default `known`. */
   trust?: Trust
-  /** The identifier of a new child, from its parent and its name. Default `parent/name`. */
-  childId?: (parent: string, name: string) => string
+  /**
+   * The identifier of a new child, from its parent and the `create_child` call that created it.
+   * Default `parent/callId`.
+   */
+  childId?: (parent: string, callId: string) => string
   /**
    * How many levels below its root a tree may grow: a root is at depth 0, its children at 1. A
    * conversation at this depth cannot create children. No limit when absent.
@@ -21,8 +24,8 @@ export type LineageOptions = {
   maxDepth?: number
 }
 
-export const childIdOf = (options: LineageOptions, parent: string, name: string): string =>
-  options.childId ? options.childId(parent, name) : `${parent}/${name}`
+export const childIdOf = (options: LineageOptions, parent: string, callId: string): string =>
+  options.childId ? options.childId(parent, callId) : `${parent}/${callId}`
 
 /** Bounds the walk up, so that links that form a cycle cannot hold a call forever. */
 const MAX_DEPTH = 1000
@@ -45,9 +48,10 @@ export function placeOf(
 }
 
 /**
- * The conversation a call names: one of the caller's children when `reference` is the name the
- * caller gave it, otherwise `reference` itself as an identifier. Names let a model reach a child
- * created in the background, whose receipt cannot carry the child's identifier.
+ * The conversation a call names: one of the caller's children when `reference` is the identifier
+ * of the `create_child` call that created it, otherwise `reference` itself as an identifier. A
+ * model knows its own call identifiers, not always its conversation's, so it can reach a child
+ * created in the background, whose receipt carries nothing, from the start.
  */
 export function resolve(
   options: LineageOptions,

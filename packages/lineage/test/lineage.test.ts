@@ -96,9 +96,6 @@ describe('the lineage rules', () => {
     expect(parseCall(SEND_MESSAGE, { conversation: 'a' })).toEqual({
       error: 'The input needs text as text.',
     })
-    expect(parseCall(CREATE_CHILD, { name: 'a/b', task: 't' })).toEqual({
-      error: 'A name cannot contain "/".',
-    })
   })
 })
 
@@ -137,36 +134,37 @@ describe('conversations in a tree', () => {
     const w = world({
       root: (_r, n) =>
         n === 0 ? call('c1', CREATE_CHILD, { name: 'helper', task: 'Add 2 and 2.' }) : say('Done.'),
-      'root/helper': (_r, n) =>
+      'root/c1': (_r, n) =>
         n === 0 ? call('h1', ANSWER, { conversation: 'root', question: 'c1', text: '4' }) : say(''),
     })
     await w.run('root', 'Delegate the sum.')
 
-    expect(w.tree.created).toEqual(['root/helper'])
-    const task = w.items('root/helper').find((i) => i.kind === 'agent_message')
+    expect(w.tree.created).toEqual(['root/c1'])
+    const task = w.items('root/c1').find((i) => i.kind === 'agent_message')
     expect(task?.kind === 'agent_message' && task.agent).toBe('root')
     expect(task?.kind === 'agent_message' && task.trust).toBe('known')
     expect(JSON.stringify(task)).toContain('question \\"c1\\"')
     expect(w.results('root')).toEqual([
-      { callId: 'c1', text: 'From conversation "root/helper":\n\n4', isError: false },
+      { callId: 'c1', text: 'From conversation "root/c1":\n\n4', isError: false },
     ])
     expect(w.items('root').at(-1)).toMatchObject({ kind: 'text', text: 'Done.' })
   })
 
-  test('a child created in the background is reached by its name, and stops with its subtree', async () => {
+  test('a child created in the background is known by the call that created it, and stops with its subtree', async () => {
     const w = world({
       root: (_r, n) =>
         n === 0
           ? call('c1', CREATE_CHILD, { name: 'h', task: 'Wait.', background: true })
           : n === 1
-            ? call('c2', STOP_CONVERSATION, { conversation: 'h' })
+            ? call('c2', STOP_CONVERSATION, { conversation: 'c1' })
             : say('Stopped.'),
     })
-    w.tree.link('root/h/deep', 'root/h')
+    w.tree.link('root/c1/deep', 'root/c1')
     await w.run('root', 'Go.')
-    expect(w.tree.stopped).toEqual(['root/h', 'root/h/deep'])
+    expect(w.tree.created).toEqual(['root/c1'])
+    expect(w.tree.stopped).toEqual(['root/c1', 'root/c1/deep'])
     expect(w.results('root').find((r) => r.callId === 'c2')?.text).toBe(
-      'Stopped root/h and 1 conversation below it.',
+      'Stopped root/c1 and 1 conversation below it.',
     )
   })
 
@@ -175,7 +173,7 @@ describe('conversations in a tree', () => {
       {
         root: (_r, n) =>
           n === 0 ? call('c1', CREATE_CHILD, { name: 'h', task: 'Split it.' }) : say('Done.'),
-        'root/h': (_r, n) =>
+        'root/c1': (_r, n) =>
           n === 0
             ? call('h1', CREATE_CHILD, { name: 'g', task: 'Part one.' })
             : n === 1
@@ -186,8 +184,8 @@ describe('conversations in a tree', () => {
       1,
     )
     await w.run('root', 'Go.')
-    expect(w.tree.created).toEqual(['root/h'])
-    expect(w.results('root/h').find((r) => r.callId === 'h1')).toMatchObject({
+    expect(w.tree.created).toEqual(['root/c1'])
+    expect(w.results('root/c1').find((r) => r.callId === 'h1')).toMatchObject({
       text: 'Permission denied: The tree cannot grow deeper: its maximum depth is 1.',
       isError: true,
     })
@@ -251,12 +249,12 @@ describe('conversations in a tree', () => {
         n === 0
           ? call('c1', CREATE_CHILD, { name: 'h', task: 'Wait.', background: true })
           : n === 1
-            ? call('c2', STOP_CONVERSATION, { conversation: 'h' })
+            ? call('c2', STOP_CONVERSATION, { conversation: 'c1' })
             : say('Moving on.'),
     })
     await w.run('root', 'Go.')
     expect(w.results('root').find((r) => r.callId === 'c1' && r.isError)?.text).toBe(
-      'Conversation "root/h" was stopped before it answered.',
+      'Conversation "root/c1" was stopped before it answered.',
     )
     expect(w.tree.questions()).toEqual([])
     expect(w.items('root').at(-1)).toMatchObject({ kind: 'text', text: 'Moving on.' })
@@ -266,7 +264,7 @@ describe('conversations in a tree', () => {
     const w = world({
       root: (_r, n) =>
         n === 0 ? call('c1', CREATE_CHILD, { name: 'h', task: 'Work.' }) : say('Done.'),
-      'root/h': (_r, n) =>
+      'root/c1': (_r, n) =>
         n === 0
           ? call('q1', ASK, { conversation: 'root', question: 'Which file?' })
           : n === 1
@@ -274,8 +272,8 @@ describe('conversations in a tree', () => {
             : say(''),
     })
     await w.run('root', 'Delegate.')
-    expect(w.results('root/h')[0]).toMatchObject({ callId: 'q1', isError: true })
-    expect(w.results('root/h')[0]?.text).toContain('waiting for your answer')
+    expect(w.results('root/c1')[0]).toMatchObject({ callId: 'q1', isError: true })
+    expect(w.results('root/c1')[0]?.text).toContain('waiting for your answer')
     expect(w.items('root').at(-1)).toMatchObject({ kind: 'text', text: 'Done.' })
   })
 
@@ -293,7 +291,7 @@ describe('conversations in a tree', () => {
     const first = await Effect.runPromise(tools.run(request))
     const again = await Effect.runPromise(tools.run(request))
     expect([first, again]).toEqual([{ type: 'running' }, { type: 'running' }])
-    expect(tree.created).toEqual(['root/h'])
+    expect(tree.created).toEqual(['root/c1'])
     expect(tree.queue).toHaveLength(1)
   })
 
@@ -444,8 +442,8 @@ describe('conversations in a tree', () => {
       ),
     )
     expect(failure).toMatchObject({ _tag: 'ToolFailed' })
-    expect((failure as { message: string }).message).toContain('The child h (root/h) exists')
-    expect(tree.created).toEqual(['root/h'])
+    expect((failure as { message: string }).message).toContain('The child h (root/c1) exists')
+    expect(tree.created).toEqual(['root/c1'])
     expect(tree.questions()).toEqual([])
   })
 

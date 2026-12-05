@@ -14,7 +14,7 @@ export class LineageCrashed extends Data.TaggedError('LineageCrashed')<{ cause: 
 export type LineageFailure = LineageFailed | LineageCrashed
 
 export type CreateRequest = {
-  /** The identifier lineage chose for the child, from its parent and its name. */
+  /** The identifier lineage chose for the child, from its parent and the call that created it. */
   id: string
   parent: string
   /** The name the parent gave the child. */

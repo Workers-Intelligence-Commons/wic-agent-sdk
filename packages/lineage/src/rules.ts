@@ -48,7 +48,6 @@ export function parseCall(tool: LineageTool, input: unknown): LineageCall | { er
     case CREATE_CHILD: {
       const error = need('name', 'task')
       if (error) return { error }
-      if (get('name').includes('/')) return { error: 'A name cannot contain "/".' }
       return { tool, name: get('name'), task: get('task') }
     }
     case STOP_CONVERSATION: {
