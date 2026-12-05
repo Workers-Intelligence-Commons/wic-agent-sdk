@@ -20,7 +20,7 @@ Each rule holds for all code under `packages/`, tests aside, unless it says othe
 - The SDK has no notion of client, session, transport, environment, the person as a channel, or a conversation that is running or stopped. Those belong to the applications.
 - Outside compaction, what was sent to a model provider never changes: the harness only appends, so the provider's prompt cache holds.
 - The SDK ships no tool that acts on a machine (files, terminal, shell). An application gives the harness the tools it acts through.
-- Authentication never happens in the SDK. An adapter that reaches the network receives a `fetch` function from the application, which adds the credentials.
+- Authentication never happens in the SDK. An adapter that reaches the network receives a `fetch` function from the application, which adds the credentials. The one exception is `model-pi`, which receives a function that returns a provider's credential at each call and passes it to pi-ai; the credential never reaches the harness.
 - Effect 4 is the effect system. The pure decision logic uses no Effect. Every port is an Effect service with a closed set of tagged failures. The harness offers an Effect entry point and a promise entry point, and the promise one returns failures as tagged values instead of throwing. The public API exposes no module that Effect marks unstable, because those can break in a minor release: `boundaries` lets package sources import only the root `effect` module.
 - TypeScript is strict. Each package exports its `.ts` sources directly; there is no build step.
 - Code and comments are in English. A comment says what the code cannot show, and never how the code came to be.

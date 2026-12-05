@@ -32,17 +32,7 @@ import { fromPiMessage, nativeToolLoading, toPiContext } from './context.ts'
 export type { PiOpaque, Target } from './context.ts'
 export { fromPiMessage, nativeToolLoading, opaqueProvider, toPiContext } from './context.ts'
 
-/**
- * The API key handed to pi-ai, which refuses to send a request without one. It reaches `fetch` in
- * the provider's authentication header, and the application's `fetch` replaces it with the real
- * credential. It starts with `sk-` because pi-ai reads any other OpenAI key as a ChatGPT sign-in.
- */
-export const CREDENTIAL_PLACEHOLDER = 'sk-placeholder-set-by-fetch'
-
-/**
- * pi-ai APIs that cannot send their requests through the given `fetch`: they would authenticate
- * on their own, or not at all.
- */
+/** pi-ai APIs that cannot send their requests through a `fetch` the application gives. */
 const APIS_WITHOUT_FETCH: ReadonlySet<string> = new Set([
   'google-generative-ai',
   'google-vertex',
@@ -72,10 +62,16 @@ export type PiModelOptions = {
   /** The pi-ai model, for example one of `anthropicProvider().getModels()`. */
   model: Model<Api>
   /**
-   * Sends every request to the provider. The application gives it, and it adds the credentials in
-   * place of `CREDENTIAL_PLACEHOLDER`: this adapter never authenticates.
+   * The credential for a provider, read at the moment of each call and handed to pi-ai: an API
+   * key, or a subscription token such as an Anthropic OAuth token, which pi-ai recognizes. The
+   * application signs in, keeps and refreshes it; this adapter only passes it on.
    */
-  fetch: typeof fetch
+  credential: (provider: string) => string | Promise<string>
+  /**
+   * Sends every request to the provider, in place of the global `fetch`. The APIs that cannot use
+   * it (Google, Vertex, Bedrock, OpenAI Codex) are refused when it is given.
+   */
+  fetch?: typeof fetch
   /** Tokens the model accepts in one request; the model's context window by default. */
   contextSize?: number
   /** Level when a request carries none; a request's own level comes first. */
@@ -199,12 +195,20 @@ export function piModel(options: PiModelOptions): ModelPort {
     }
     return Stream.unwrap(
       Effect.gen(function* () {
-        if (APIS_WITHOUT_FETCH.has(model.api)) {
+        if (options.fetch && APIS_WITHOUT_FETCH.has(model.api)) {
           return yield* new ModelFailed({
             message: `The pi-ai API ${model.api} cannot send its requests through the given fetch.`,
             retryable: false,
           })
         }
+        const apiKey = yield* Effect.tryPromise({
+          try: async () => options.credential(model.provider),
+          catch: (cause) =>
+            new ModelFailed({
+              message: `No credential for ${model.provider}: ${String(cause)}`,
+              retryable: false,
+            }),
+        })
         const controller = new AbortController()
         yield* Effect.addFinalizer(() => Effect.sync(() => controller.abort()))
         const source = yield* Effect.try({
@@ -216,8 +220,8 @@ export function piModel(options: PiModelOptions): ModelPort {
                 ...options.request,
                 // The conversation is the unit whose prefix the provider can cache.
                 sessionId: request.conversationId,
-                apiKey: CREDENTIAL_PLACEHOLDER,
-                fetch: options.fetch,
+                apiKey,
+                ...(options.fetch ? { fetch: options.fetch } : {}),
                 signal: controller.signal,
                 onResponse: (response) => {
                   status = response.status

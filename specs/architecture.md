@@ -140,7 +140,11 @@ The harness knows the context size of the model it calls, from the model port, a
 
 ### Authentication
 
-The harness and its adapters never authenticate. Every adapter that reaches the network, a model adapter or an MCP connection, receives a `fetch` function from the application. That function adds the key, refreshes and replays an OAuth token, signs the request, or uses a client certificate. Signing in, redirections and consent belong to the application, whatever the method.
+The harness and its adapters never sign in: credentials come from the application. An adapter that reaches the network, a model adapter or an MCP connection, receives a `fetch` function from the application. That function adds the key, refreshes and replays an OAuth token, signs the request, or uses a client certificate.
+
+The pi-ai model adapter is the exception. Its library reaches some providers without a `fetch` it can be given, and recognizes a subscription sign-in, such as an Anthropic OAuth token, by the credential itself. So the application gives that adapter a function that returns the credential for a provider at the moment of each call, and the adapter hands it to the library; a `fetch` can still be given as well. The credential never goes through the harness core.
+
+Signing in, refreshing, redirections and consent belong to the application, whatever the method.
 
 ### Permissions
 

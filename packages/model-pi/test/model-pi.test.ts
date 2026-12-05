@@ -28,7 +28,6 @@ import {
 import { Effect, Stream } from 'effect'
 
 import {
-  CREDENTIAL_PLACEHOLDER,
   fromPiMessage,
   nativeToolLoading,
   piModel,
@@ -74,6 +73,9 @@ const request = (view: ViewEntry[], toolSearch = false): ModelRequest => ({
 const collect = (stream: Stream.Stream<ModelEvent, unknown>) =>
   Effect.runPromise(Stream.runCollect(stream).pipe(Effect.map((c) => [...c])))
 
+/** The faux provider asks for no credential, so any will do. */
+const key = () => 'sk-test'
+
 const noFetch: typeof fetch = Object.assign(
   () => Promise.reject(new Error('The faux provider sends no request.')),
   { preconnect: () => {} },
@@ -90,7 +92,7 @@ describe('streaming through pi-ai', () => {
   test('streams deltas, then the parts of the response', async () => {
     const handle = fauxProvider()
     handle.setResponses([fauxAssistantMessage([fauxText('Hello.')])])
-    const model = piModel({ provider: handle.provider, model: handle.getModel(), fetch: noFetch })
+    const model = piModel({ provider: handle.provider, model: handle.getModel(), credential: key })
     const events = await collect(model.stream(request([message('Hi')])))
     const deltas = events.flatMap((e) => (e.type === 'text_delta' ? [e.text] : []))
     expect(deltas.join('')).toBe('Hello.')
@@ -104,7 +106,7 @@ describe('streaming through pi-ai', () => {
     handle.setResponses([
       fauxAssistantMessage('', { stopReason: 'error', errorMessage: 'Overloaded.' }),
     ])
-    const model = piModel({ provider: handle.provider, model: handle.getModel(), fetch: noFetch })
+    const model = piModel({ provider: handle.provider, model: handle.getModel(), credential: key })
     const exit = await Effect.runPromise(
       Effect.flip(Stream.runCollect(model.stream(request([message('Hi')])))),
     )
@@ -118,7 +120,7 @@ describe('streaming through pi-ai', () => {
         stopReason: 'length',
       }),
     ])
-    const model = piModel({ provider: handle.provider, model: handle.getModel(), fetch: noFetch })
+    const model = piModel({ provider: handle.provider, model: handle.getModel(), credential: key })
     const events: ModelEvent[] = []
     const failure = await Effect.runPromise(
       Effect.flip(
@@ -139,7 +141,7 @@ describe('streaming through pi-ai', () => {
       errorMessage: 'Provider finish_reason: content_filter',
     })
     handle.setResponses([{ ...stopped, rawStopReason: 'content_filter' }])
-    const model = piModel({ provider: handle.provider, model: handle.getModel(), fetch: noFetch })
+    const model = piModel({ provider: handle.provider, model: handle.getModel(), credential: key })
     const failure = await Effect.runPromise(
       Effect.flip(Stream.runCollect(model.stream(request([message('Hi')])))),
     )
@@ -148,14 +150,14 @@ describe('streaming through pi-ai', () => {
 
   test('states the context size and the reasoning levels of the model', () => {
     const handle = fauxProvider({ models: [{ id: 'r', reasoning: true, contextWindow: 1234 }] })
-    const model = piModel({ provider: handle.provider, model: handle.getModel(), fetch: noFetch })
+    const model = piModel({ provider: handle.provider, model: handle.getModel(), credential: key })
     expect(model.contextSize).toBe(1234)
     expect(model.reasoningLevels).toContain('high')
     expect(
       piModel({
         provider: handle.provider,
         model: handle.getModel(),
-        fetch: noFetch,
+        credential: key,
         contextSize: 99,
       }).contextSize,
     ).toBe(99)
@@ -173,12 +175,42 @@ describe('streaming through pi-ai', () => {
     const model = piModel({
       provider: handle.provider,
       model: { ...handle.getModel(), api: 'google-generative-ai' },
+      credential: key,
       fetch: noFetch,
     })
     const failure = await Effect.runPromise(
       Effect.flip(Stream.runCollect(model.stream(request([message('Hi')])))),
     )
     expect(failure).toBeInstanceOf(ModelFailed)
+  })
+
+  test('without a fetch, an API that cannot take one is not refused', async () => {
+    const handle = fauxProvider()
+    handle.setResponses([fauxAssistantMessage([fauxText('Hello.')])])
+    const model = piModel({
+      provider: handle.provider,
+      model: { ...handle.getModel(), api: 'google-generative-ai' },
+      credential: key,
+    })
+    const events = await collect(model.stream(request([message('Hi')])))
+    expect(events.filter((e) => e.type === 'part')).toHaveLength(1)
+  })
+
+  test('a credential that cannot be read fails the call, and nothing is sent', async () => {
+    const handle = fauxProvider()
+    handle.setResponses([fauxAssistantMessage([fauxText('Hello.')])])
+    const model = piModel({
+      provider: handle.provider,
+      model: handle.getModel(),
+      credential: async () => {
+        throw new Error('signed out')
+      },
+    })
+    const failure = await Effect.runPromise(
+      Effect.flip(Stream.runCollect(model.stream(request([message('Hi')])))),
+    )
+    expect(failure).toMatchObject({ _tag: 'ModelFailed', retryable: false })
+    expect(handle.state.callCount).toBe(0)
   })
 })
 
@@ -370,7 +402,7 @@ function anthropicAnswer(text: string): Response {
 }
 
 describe('on the Anthropic API', () => {
-  test('sends through the given fetch, with the placeholder in place of a key, and loads tools natively', async () => {
+  test('sends through the given fetch, with the credential read for the call, and loads tools natively', async () => {
     const provider = anthropicProvider()
     const model = provider.getModels().find((m) => m.id === 'claude-sonnet-5-5')
     if (!model) throw new Error('claude-sonnet-5-5 is missing from the pi-ai catalog.')
@@ -383,7 +415,16 @@ describe('on the Anthropic API', () => {
       },
       { preconnect: () => {} },
     ) as typeof fetch
-    const port = piModel({ provider, model, fetch: fetchFake })
+    const asked: string[] = []
+    const port = piModel({
+      provider,
+      model,
+      credential: (name) => {
+        asked.push(name)
+        return 'sk-ant-api03-real'
+      },
+      fetch: fetchFake,
+    })
     const search = asView([
       { type: 'tool_call', callId: 's1', tool: SEARCH_TOOL.name, input: { query: 'weather' } },
     ])
@@ -396,9 +437,33 @@ describe('on the Anthropic API', () => {
       { type: 'usage', usage: { input: 10, output: 3, cacheRead: 0, cacheWrite: 0 } },
     ])
     const [request0] = sent
-    expect(request0?.headers.get('x-api-key')).toBe(CREDENTIAL_PLACEHOLDER)
+    expect(asked).toEqual(['anthropic'])
+    expect(request0?.headers.get('x-api-key')).toBe('sk-ant-api03-real')
     expect(request0?.body.tools.map((t) => t.name)).toContain(SEARCH_TOOL.name)
     expect(JSON.stringify(request0?.body.messages)).toContain('tool_addition')
+  })
+
+  test('a subscription token goes to pi-ai as such, so it signs the request as a subscription', async () => {
+    const provider = anthropicProvider()
+    const model = provider.getModels().find((m) => m.id === 'claude-sonnet-5-5')
+    if (!model) throw new Error('claude-sonnet-5-5 is missing from the pi-ai catalog.')
+    const headers: Headers[] = []
+    const fetchFake = Object.assign(
+      async (_url: string | URL | Request, init?: RequestInit) => {
+        headers.push(new Headers(init?.headers))
+        return anthropicAnswer('Hi.')
+      },
+      { preconnect: () => {} },
+    ) as typeof fetch
+    const port = piModel({
+      provider,
+      model,
+      credential: () => 'sk-ant-oat01-subscription',
+      fetch: fetchFake,
+    })
+    await collect(port.stream(request([message('Hi')])))
+    expect(headers[0]?.get('authorization')).toBe('Bearer sk-ant-oat01-subscription')
+    expect(headers[0]?.get('x-api-key')).toBeNull()
   })
 })
 
@@ -442,7 +507,7 @@ runSuite(
       }[scenario],
     ])
     const provider = scenario === 'text' ? counting(handle.provider) : handle.provider
-    return piModel({ provider, model: handle.getModel(), fetch: noFetch })
+    return piModel({ provider, model: handle.getModel(), credential: key })
   }),
   { describe, test },
 )
