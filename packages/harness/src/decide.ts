@@ -146,8 +146,9 @@ export type FinalState =
   /** The application sends a `timeout` input at `at` or later, so the waiting calls fail. */
   | { type: 'deadline'; at: string; callIds: string[] }
   /**
-   * The turn alone no longer fits the model's context, and nothing in it can be summarized. The
-   * application decides what follows, for example an interrupt, or a resume with a larger model.
+   * The last response of the turn and its results alone no longer fit the model's context, so
+   * nothing left can be summarized. The application decides what follows, for example an
+   * interrupt, or a resume with a larger model.
    */
   | { type: 'context_exceeded' }
 

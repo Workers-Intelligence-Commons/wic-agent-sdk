@@ -56,7 +56,7 @@ The inputs form a closed list:
 - context injected by the application, as system or as user, with its trust level. Context may also be written without starting a turn: it then reaches the model with the next call;
 - a message from another agent;
 - the outcome of an earlier tool call: its result, or the decision on its pending permission;
-- an interruption;
+- an interruption. It fails the calls that still wait, for a permission or an awaited outcome, and leaves running background calls running: their outcomes may still arrive, and the application cancels them if it wants;
 - a request to resume unfinished work, after a wake-up, after a turn that ran out of budget or after a failed model call. A resume starts no new work: to have an agent act on a wake-up, the application sends context;
 - a timeout, sent at or after the time of a deadline, which fails the calls that waited too long.
 
@@ -68,7 +68,7 @@ The output is a stream of the items written and the text as it streams. It ends 
 - the outcome of given tool calls;
 - a call back, because the work is not finished;
 - a deadline, after which the application sends a timeout input;
-- a decision from the application, because the turn alone exceeds the model's context (context exceeded).
+- a decision from the application, because the last response of the turn and its results alone exceed the model's context (context exceeded).
 
 The application reads the final state and decides what happens next, for example a wake-up, a notification or nothing.
 
@@ -138,7 +138,7 @@ A model failure is structured. It carries the provider's status and error code w
 
 ### Compaction and context size
 
-The harness knows the context size of the model it calls, from the model port, and compacts before the request exceeds it. A turn that alone exceeds the context, with nothing before it left to summarize, ends with the context exceeded final state, and the application decides what follows, for example an interruption or a larger model. Compaction changes what is sent to the model but never deletes from the journal. An agent can therefore look back at what came before a compaction, through a tool the application provides that reads the journal.
+The harness knows the context size of the model it calls, from the model port, and compacts before the request exceeds it. It summarizes what came before the input that opened the current turn. When the turn itself grows past the limit through its calls, the earlier steps of the turn are summarized too, and only the last response stays whole, with its results. The turn ends with the context exceeded final state only when that last response and its results alone exceed the context, and the application decides what follows, for example an interruption or a larger model. Compaction changes what is sent to the model but never deletes from the journal. An agent can therefore look back at what came before a compaction, through a tool the application provides that reads the journal.
 
 ### Authentication
 
