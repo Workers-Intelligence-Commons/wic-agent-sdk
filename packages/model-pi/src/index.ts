@@ -80,19 +80,29 @@ export type PiModelOptions = {
 }
 
 /**
- * Stop reasons, as providers name them and pi-ai passes them on, that mean a content filter or
- * a refusal stopped the response.
+ * Stop reasons that mean a content filter, a guardrail or a refusal stopped the response, as
+ * providers name them in lower case. pi-ai passes some on with a prefix, such as the OpenAI
+ * Responses `incomplete.content_filter`, so only the part after the last dot is compared.
  */
 const FILTERED: ReadonlySet<string> = new Set([
   'content_filter',
+  'content_filtered',
+  'guardrail_intervened',
   'refusal',
   'sensitive',
-  'SAFETY',
-  'RECITATION',
-  'PROHIBITED_CONTENT',
-  'BLOCKLIST',
-  'SPII',
+  'safety',
+  'recitation',
+  'prohibited_content',
+  'blocklist',
+  'spii',
+  'image_safety',
+  'image_prohibited_content',
+  'image_recitation',
 ])
+
+/** Whether a provider's raw stop reason means a content filter stopped the response. */
+const isFiltered = (rawStopReason: string): boolean =>
+  FILTERED.has((rawStopReason.split('.').at(-1) ?? '').toLowerCase())
 
 const usageOf = (message: AssistantMessage): ModelEvent => {
   const { input, output, cacheRead, cacheWrite } = message.usage
@@ -119,8 +129,24 @@ export function piModel(options: PiModelOptions): ModelPort {
 
   const events = (request: ModelRequest) => {
     let finished = false
-    /** HTTP status of the provider's answer, once it came. */
-    let status: number | undefined
+    /**
+     * What the last request to the provider met: its HTTP status, or no answer at all. pi-ai keeps
+     * only a message from a refused request, so the adapter watches the `fetch` it hands pi-ai.
+     */
+    let reached: { status: number } | 'unreachable' | undefined
+    const watched = Object.assign(
+      async (...args: Parameters<typeof fetch>) => {
+        try {
+          const response = await (options.fetch ?? globalThis.fetch)(...args)
+          reached = { status: response.status }
+          return response
+        } catch (cause) {
+          reached = 'unreachable'
+          throw cause
+        }
+      },
+      { preconnect: () => {} },
+    ) as typeof fetch
     const reasoning = piReasoning(model, request.reasoning ?? options.reasoning)
     const toEvents = (
       event: AssistantMessageEvent,
@@ -160,7 +186,7 @@ export function piModel(options: PiModelOptions): ModelPort {
           finished = true
           const { errorMessage, rawStopReason } = event.error
           const usage = Stream.succeed(usageOf(event.error))
-          if (rawStopReason !== undefined && FILTERED.has(rawStopReason)) {
+          if (rawStopReason !== undefined && isFiltered(rawStopReason)) {
             return Stream.concat(
               usage,
               Stream.fail(
@@ -174,10 +200,13 @@ export function piModel(options: PiModelOptions): ModelPort {
           const message =
             errorMessage ??
             (event.reason === 'aborted' ? 'Model request cancelled.' : 'Provider error.')
-          // Only a status says the same request may succeed later: pi-ai names no other cause.
-          const failed = status !== undefined && status >= 400 ? status : undefined
+          // Only a refusal's status, or a provider out of reach, says the same request may
+          // succeed later: pi-ai names no other cause.
+          const failed =
+            typeof reached === 'object' && reached.status >= 400 ? reached.status : undefined
           const retryable =
-            event.reason !== 'aborted' && failed !== undefined && isRetryableStatus(failed)
+            event.reason !== 'aborted' &&
+            (failed !== undefined ? isRetryableStatus(failed) : reached === 'unreachable')
           return Stream.concat(
             usage,
             Stream.fail(
@@ -221,11 +250,9 @@ export function piModel(options: PiModelOptions): ModelPort {
                 // The conversation is the unit whose prefix the provider can cache.
                 sessionId: request.conversationId,
                 apiKey,
-                ...(options.fetch ? { fetch: options.fetch } : {}),
+                // The APIs that cannot take a fetch get none, and report no status.
+                ...(APIS_WITHOUT_FETCH.has(model.api) ? {} : { fetch: watched }),
                 signal: controller.signal,
-                onResponse: (response) => {
-                  status = response.status
-                },
                 ...(reasoning ? { reasoning } : {}),
               },
             ),

@@ -101,16 +101,17 @@ describe('streaming through pi-ai', () => {
     ])
   })
 
-  test('a provider error is a ModelFailed with its message', async () => {
+  test('an error that came with no HTTP answer is a ModelFailed with its message, not retryable', async () => {
+    // The faux provider sends no request, so no status says a later try may succeed.
     const handle = fauxProvider()
     handle.setResponses([
-      fauxAssistantMessage('', { stopReason: 'error', errorMessage: 'Overloaded.' }),
+      fauxAssistantMessage('', { stopReason: 'error', errorMessage: 'Tool schema invalid.' }),
     ])
     const model = piModel({ provider: handle.provider, model: handle.getModel(), credential: key })
     const exit = await Effect.runPromise(
       Effect.flip(Stream.runCollect(model.stream(request([message('Hi')])))),
     )
-    expect(exit).toEqual(new ModelFailed({ message: 'Overloaded.', retryable: false }))
+    expect(exit).toEqual(new ModelFailed({ message: 'Tool schema invalid.', retryable: false }))
   })
 
   test('a response cut at the output limit fails after its usage, without its truncated call', async () => {
@@ -134,18 +135,35 @@ describe('streaming through pi-ai', () => {
     expect(events.filter((e) => e.type === 'usage')).toHaveLength(1)
   })
 
-  test('a response a content filter stopped fails with that reason', async () => {
-    const handle = fauxProvider()
-    const stopped = fauxAssistantMessage('', {
-      stopReason: 'error',
-      errorMessage: 'Provider finish_reason: content_filter',
-    })
-    handle.setResponses([{ ...stopped, rawStopReason: 'content_filter' }])
-    const model = piModel({ provider: handle.provider, model: handle.getModel(), credential: key })
-    const failure = await Effect.runPromise(
-      Effect.flip(Stream.runCollect(model.stream(request([message('Hi')])))),
-    )
-    expect(failure).toMatchObject({ _tag: 'ModelCutShort', reason: 'content_filter' })
+  test('a response a content filter stopped fails with that reason, whatever the provider', async () => {
+    // Raw stop reasons as pi-ai passes them on from OpenAI Chat Completions and Responses,
+    // Anthropic, Google and Bedrock.
+    const reasons = [
+      'content_filter',
+      'incomplete.content_filter',
+      'refusal',
+      'SAFETY',
+      'IMAGE_SAFETY',
+      'guardrail_intervened',
+      'content_filtered',
+    ]
+    for (const rawStopReason of reasons) {
+      const handle = fauxProvider()
+      const stopped = fauxAssistantMessage('', {
+        stopReason: 'error',
+        errorMessage: `Provider stopped with: ${rawStopReason}`,
+      })
+      handle.setResponses([{ ...stopped, rawStopReason }])
+      const model = piModel({
+        provider: handle.provider,
+        model: handle.getModel(),
+        credential: key,
+      })
+      const failure = await Effect.runPromise(
+        Effect.flip(Stream.runCollect(model.stream(request([message('Hi')])))),
+      )
+      expect(failure).toMatchObject({ _tag: 'ModelCutShort', reason: 'content_filter' })
+    }
   })
 
   test('states the context size and the reasoning levels of the model', () => {
@@ -401,6 +419,22 @@ function anthropicAnswer(text: string): Response {
   return new Response(body, { headers: { 'content-type': 'text/event-stream' } })
 }
 
+/** A port on the Anthropic API whose requests all get `answer`. */
+const anthropicPort = (answer: () => Promise<Response>) => {
+  const provider = anthropicProvider()
+  const model = provider.getModels().find((m) => m.id === 'claude-sonnet-5-5')
+  if (!model) throw new Error('claude-sonnet-5-5 is missing from the pi-ai catalog.')
+  const fetchFake = Object.assign(answer, { preconnect: () => {} }) as typeof fetch
+  return piModel({ provider, model, credential: key, fetch: fetchFake })
+}
+const failureOf = (port: ReturnType<typeof piModel>) =>
+  Effect.runPromise(Effect.flip(Stream.runCollect(port.stream(request([message('Hi')])))))
+const refusal = (status: number, type: string) =>
+  new Response(JSON.stringify({ type: 'error', error: { type, message: type } }), {
+    status,
+    headers: { 'content-type': 'application/json' },
+  })
+
 describe('on the Anthropic API', () => {
   test('sends through the given fetch, with the credential read for the call, and loads tools natively', async () => {
     const provider = anthropicProvider()
@@ -441,6 +475,31 @@ describe('on the Anthropic API', () => {
     expect(request0?.headers.get('x-api-key')).toBe('sk-ant-api03-real')
     expect(request0?.body.tools.map((t) => t.name)).toContain(SEARCH_TOOL.name)
     expect(JSON.stringify(request0?.body.messages)).toContain('tool_addition')
+  })
+
+  test('an HTTP refusal gives its status, and says whether a later try may succeed', async () => {
+    const cases = [
+      [400, 'invalid_request_error', false],
+      [401, 'authentication_error', false],
+      [408, 'timeout_error', true],
+      [409, 'conflict_error', true],
+      [425, 'too_early', true],
+      [429, 'rate_limit_error', true],
+      [500, 'api_error', true],
+      [529, 'overloaded_error', true],
+    ] as const
+    for (const [status, type, retryable] of cases) {
+      const failure = await failureOf(anthropicPort(async () => refusal(status, type)))
+      expect(failure).toMatchObject({ _tag: 'ModelFailed', status, retryable })
+    }
+  })
+
+  test('a provider that cannot be reached is a retryable failure, with no status', async () => {
+    const failure = await failureOf(
+      anthropicPort(() => Promise.reject(new TypeError('fetch failed'))),
+    )
+    expect(failure).toMatchObject({ _tag: 'ModelFailed', retryable: true })
+    expect(failure).not.toHaveProperty('status')
   })
 
   test('a subscription token goes to pi-ai as such, so it signs the request as a subscription', async () => {
