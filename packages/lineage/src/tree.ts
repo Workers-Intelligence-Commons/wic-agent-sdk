@@ -14,6 +14,11 @@ export type LineageOptions = {
   trust?: Trust
   /** The identifier of a new child, from its parent and its name. Default `parent/name`. */
   childId?: (parent: string, name: string) => string
+  /**
+   * How many levels below its root a tree may grow: a root is at depth 0, its children at 1. A
+   * conversation at this depth cannot create children. No limit when absent.
+   */
+  maxDepth?: number
 }
 
 export const childIdOf = (options: LineageOptions, parent: string, name: string): string =>

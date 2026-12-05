@@ -13,11 +13,20 @@ import {
   lineageFromPromise,
   lineageTools,
   parseCall,
+  type Place,
   SEND_MESSAGE,
   STOP_CONVERSATION,
 } from '@workers-intelligence-commons/lineage'
 
 import { call, memoryTree, say, world } from './world.ts'
+
+/** What the rules answer a `create_child` from `caller`, with budget left. */
+const create = (caller: Place, maxDepth?: number) =>
+  decideLineage(CREATE_CHILD, {
+    caller,
+    budgetLeft: 5,
+    ...(maxDepth !== undefined ? { maxDepth } : {}),
+  }).answer
 
 describe('the lineage rules', () => {
   const root = { id: 'root', ancestors: [] }
@@ -72,6 +81,13 @@ describe('the lineage rules', () => {
     expect(spent(SEND_MESSAGE)).toBe('deny')
     expect(spent(ASK)).toBe('deny')
     expect(spent(ANSWER)).toBe('allow')
+  })
+
+  test('a tree grows down to its maximum depth, and without one has no limit', () => {
+    expect([create(root, 1), create(a, 1), create(ax, 2)]).toEqual(['allow', 'deny', 'deny'])
+    expect(create({ id: 'deep', ancestors: Array.from({ length: 50 }, (_, i) => `p${i}`) })).toBe(
+      'allow',
+    )
   })
 
   test('an input that lacks a field is refused with what is missing', () => {
@@ -130,6 +146,29 @@ describe('conversations in a tree', () => {
     expect(w.results('root').find((r) => r.callId === 'c2')?.text).toBe(
       'Stopped root/h and 1 conversation below it.',
     )
+  })
+
+  test('a child at the maximum depth cannot create children of its own', async () => {
+    const w = world(
+      {
+        root: (_r, n) =>
+          n === 0 ? call('c1', CREATE_CHILD, { name: 'h', task: 'Split it.' }) : say('Done.'),
+        'root/h': (_r, n) =>
+          n === 0
+            ? call('h1', CREATE_CHILD, { name: 'g', task: 'Part one.' })
+            : n === 1
+              ? call('h2', ANSWER, { conversation: 'root', question: 'c1', text: 'Alone.' })
+              : say(''),
+      },
+      10,
+      1,
+    )
+    await w.run('root', 'Go.')
+    expect(w.tree.created).toEqual(['root/h'])
+    expect(w.results('root/h').find((r) => r.callId === 'h1')).toMatchObject({
+      text: 'Permission denied: The tree cannot grow deeper: its maximum depth is 1.',
+      isError: true,
+    })
   })
 
   test('a conversation cannot stop its parent or its sibling', async () => {

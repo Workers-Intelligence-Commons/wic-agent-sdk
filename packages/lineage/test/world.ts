@@ -115,7 +115,7 @@ function scriptedModel(scripts: Record<string, Script>, seen: ModelRequest[]): M
   }
 }
 
-export function world(scripts: Record<string, Script>, budget = 10) {
+export function world(scripts: Record<string, Script>, budget = 10, maxDepth?: number) {
   const tree = memoryTree(budget)
   const journal = memoryJournal()
   const requests: ModelRequest[] = []
@@ -127,6 +127,7 @@ export function world(scripts: Record<string, Script>, budget = 10) {
     ),
     permissions: lineagePermissions({
       port: tree.port,
+      ...(maxDepth !== undefined ? { maxDepth } : {}),
       otherwise: rulesPermissions({
         rules: [{ meta: LINEAGE_META, answer: 'allow' }],
         otherwise: { answer: 'deny', reason: 'Not allowed.' },

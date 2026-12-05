@@ -71,7 +71,14 @@ function lineageDecision(
     if ('error' in call) return { answer: 'deny', reason: call.error } as const
     const caller = yield* placeOf(options.port, request.conversationId)
     const budgetLeft = yield* options.port.budgetLeft(rootOf(caller))
-    if (call.tool === CREATE_CHILD) return decideLineage(call.tool, { caller, budgetLeft })
+    if (call.tool === CREATE_CHILD) {
+      const { maxDepth } = options
+      return decideLineage(call.tool, {
+        caller,
+        budgetLeft,
+        ...(maxDepth !== undefined ? { maxDepth } : {}),
+      })
+    }
     const targetId = yield* resolve(options, request.conversationId, call.conversation)
     const target = yield* placeOf(options.port, targetId)
     const facts = { caller, target, budgetLeft }

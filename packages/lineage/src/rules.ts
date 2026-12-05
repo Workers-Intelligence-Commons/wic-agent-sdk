@@ -91,6 +91,8 @@ export type LineageFacts = {
   target?: Place
   /** Messages between agents the caller's tree may still send. */
   budgetLeft: number
+  /** For `create_child`: the depth below its root that the tree may reach, if limited. */
+  maxDepth?: number
   /** For `answer`: whether the target has an open question with that identifier for the caller. */
   askedCaller?: boolean
   /**
@@ -111,7 +113,7 @@ export const BUDGET_SPENT = 'The budget for messages between agents in this tree
 export const SPENDS_BUDGET: readonly LineageTool[] = [CREATE_CHILD, SEND_MESSAGE, ASK]
 
 /**
- * The lineage rules. A conversation may create children; stop only its own descendants, whose
+ * The lineage rules. A conversation may create children, down to the tree's maximum depth; stop only its own descendants, whose
  * subtrees stop with them; message or ask any other conversation of its tree; and answer only a
  * question or task given to it. It may not ask a conversation that waits for it, which could never
  * read the question. Creating, messaging and asking each spend one message of the tree's budget,
@@ -122,7 +124,12 @@ export function decideLineage(tool: LineageTool, facts: LineageFacts): LineageDe
   if (SPENDS_BUDGET.includes(tool) && facts.budgetLeft <= 0) {
     return deny(BUDGET_SPENT)
   }
-  if (tool === CREATE_CHILD) return ALLOW
+  if (tool === CREATE_CHILD) {
+    const depth = facts.caller.ancestors.length + 1
+    return facts.maxDepth !== undefined && depth > facts.maxDepth
+      ? deny(`The tree cannot grow deeper: its maximum depth is ${facts.maxDepth}.`)
+      : ALLOW
+  }
   const target = facts.target
   if (!target) return deny('The call names no conversation.')
   if (target.id === facts.caller.id) return deny('A conversation cannot do this to itself.')
