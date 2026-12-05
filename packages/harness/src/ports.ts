@@ -72,12 +72,25 @@ export type ToolRequest = {
 /** `running`: the outcome arrives later, as an input to `send`. */
 export type ToolRun = { type: 'done'; output: Part[]; isError?: boolean } | { type: 'running' }
 
+/**
+ * A listing that leaves out the tools of the sources that could not be listed, each named by its
+ * failure, which the harness reports as a port failure.
+ */
+export type PartialToolList = { tools: readonly ToolSpec[]; failures: readonly ToolFailure[] }
+
+/** The tools of a listing, whole or partial. */
+export const listedTools = (listing: readonly ToolSpec[] | PartialToolList): readonly ToolSpec[] =>
+  'tools' in listing ? listing.tools : listing
+
 export type ToolsPort = {
   /**
    * The tools the conversation can reach. With a fixed tool list, the list read when the
-   * conversation opens is the one presented for its whole life.
+   * conversation opens is the one presented for its whole life, so a partial listing at that
+   * moment leaves out the missing tools for good.
    */
-  readonly list: (conversationId: string) => Effect.Effect<readonly ToolSpec[], ToolFailure>
+  readonly list: (
+    conversationId: string,
+  ) => Effect.Effect<readonly ToolSpec[] | PartialToolList, ToolFailure>
   /**
    * Runs a call, at least once. The harness records the outcome only after `run` returns, so when
    * that record cannot be written, for example on a journal conflict or a Worker stopped mid-call,

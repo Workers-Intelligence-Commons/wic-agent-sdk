@@ -4,7 +4,7 @@
 import { describe, expect, test } from 'bun:test'
 import { Effect } from 'effect'
 
-import type { ToolRequest } from '@workers-intelligence-commons/harness'
+import { listedTools, type ToolRequest } from '@workers-intelligence-commons/harness'
 import { annotations, connectMcp, toParts } from '@workers-intelligence-commons/harness/mcp'
 import { runSuite, toolsConformance } from '@workers-intelligence-commons/testing'
 
@@ -89,7 +89,7 @@ describe('MCP', () => {
       },
     ])
     try {
-      const specs = await Effect.runPromise(mcp.list('c1'))
+      const specs = listedTools(await Effect.runPromise(mcp.list('c1')))
       expect(specs.map((s) => s.name)).toEqual(['notes__search', 'notes__delete'])
       expect(specs[0]).toMatchObject({
         modes: ['awaited'],

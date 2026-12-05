@@ -1309,4 +1309,23 @@ describe('combined tools', () => {
     const failure = await Effect.runPromise(Effect.flip(tools.run(toolRequest('other'))))
     expect(failure).toMatchObject({ _tag: 'ToolFailed', message: 'registry down' })
   })
+
+  test('a port whose listing fails is left out of the list and reported as a port failure', async () => {
+    const w = world({
+      model: (_, n) => (n === 0 ? call('k1', 'echo') : say('Done')),
+      options: { tools: combineTools(down, served) },
+    })
+    const events = await w.send(hello)
+    expect(events).toContainEqual({
+      type: 'port_failure',
+      failure: new ToolFailed({ message: 'registry down' }),
+    })
+    expect(w.requests[0]?.tools.map((t) => t.name)).toEqual(['echo'])
+    expect(finalOf(events)).toEqual({ type: 'final', final: { type: 'done' } })
+  })
+
+  test('when every port fails to list, the list fails', async () => {
+    const failure = await Effect.runPromise(Effect.flip(combineTools(down, down).list('c1')))
+    expect(failure).toMatchObject({ _tag: 'ToolFailed', message: 'registry down' })
+  })
 })

@@ -26,7 +26,15 @@ import {
 import { closestReasoning, compactionThreshold } from './fit.ts'
 import { deterministicUuid } from './ids.ts'
 import type { FreeText, Item, ModelFailureRecord, ModelUsage, Part, ToolMode } from './journal.ts'
-import { Journal, Model, type ModelRequest, Permissions, type ToolRun, Tools } from './ports.ts'
+import {
+  Journal,
+  listedTools,
+  Model,
+  type ModelRequest,
+  Permissions,
+  type ToolRun,
+  Tools,
+} from './ports.ts'
 import { type CallState, extend, replay, type State } from './state.ts'
 import {
   CALL_TOOL,
@@ -109,6 +117,16 @@ export const run = (
     const roomOf = (opened: State['opened']) =>
       compactionThreshold(model.contextSize, prefixOf(opened), undefined)
 
+    /** The tools listed for the conversation; the sources a partial listing left out are reported. */
+    const listTools = () =>
+      Effect.gen(function* () {
+        const listing = yield* tools.list(conversationId)
+        if ('failures' in listing) {
+          for (const failure of listing.failures) yield* emit({ type: 'port_failure', failure })
+        }
+        return listedTools(listing)
+      })
+
     const write = (items: readonly Item[]) =>
       Effect.gen(function* () {
         if (items.length === 0) return
@@ -125,7 +143,7 @@ export const run = (
         freeText: input.opening?.freeText ?? config.freeText ?? 'direct',
         toolMode: input.opening?.toolMode ?? config.toolMode ?? 'fixed',
         instructions: config.instructions ?? '',
-        tools: !state.opened && opensConversation(input) ? yield* tools.list(conversationId) : [],
+        tools: !state.opened && opensConversation(input) ? yield* listTools() : [],
       },
       limitsOf(state.opened),
     )
@@ -178,7 +196,7 @@ export const run = (
       Effect.gen(function* () {
         const reached = reachedTool(call, toolMode)
         const specs: readonly ToolSpec[] =
-          toolMode === 'open' ? yield* tools.list(conversationId) : (opened?.specs ?? [])
+          toolMode === 'open' ? yield* listTools() : (opened?.specs ?? [])
         const spec = specs.find((t) => t.name === reached.tool)
         const passed = spec ? withoutBackground(reached.input, spec.modes) : reached.input
         return { tool: reached.tool, input: passed, spec, specs }
@@ -363,13 +381,11 @@ export const run = (
           // tools its calls reach are checked when they run instead.
           const specs =
             toolMode === 'open' && asksCallTool
-              ? yield* tools
-                  .list(conversationId)
-                  .pipe(
-                    Effect.catch((failure) =>
-                      emit({ type: 'port_failure', failure }).pipe(Effect.as(undefined)),
-                    ),
-                  )
+              ? yield* listTools().pipe(
+                  Effect.catch((failure) =>
+                    emit({ type: 'port_failure', failure }).pipe(Effect.as(undefined)),
+                  ),
+                )
               : undefined
           yield* write(
             record(

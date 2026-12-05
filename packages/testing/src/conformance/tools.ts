@@ -1,7 +1,12 @@
 // What every tools port must hold: a well-formed list, and a well-formed run of a call the port's
 // author chooses.
 
-import { type CallMode, type Part, type ToolsPort } from '@workers-intelligence-commons/harness'
+import {
+  type CallMode,
+  listedTools,
+  type Part,
+  type ToolsPort,
+} from '@workers-intelligence-commons/harness'
 
 import { outcome } from './run.ts'
 import { check, checkEqual, type ConformanceSuite } from './suite.ts'
@@ -38,9 +43,9 @@ export function toolsConformance(
           const setup = await make()
           const listed = await outcome(setup.tools.list(setup.conversationId ?? 'c1'))
           check(listed.ok, `the list failed: ${JSON.stringify(listed)}`)
-          const names = listed.value.map((t) => t.name)
+          const names = listedTools(listed.value).map((t) => t.name)
           checkEqual(new Set(names).size, names.length, 'tool names are unique')
-          for (const spec of listed.value) {
+          for (const spec of listedTools(listed.value)) {
             check(spec.name.length > 0, 'a tool has a name')
             check(typeof spec.description === 'string', `${spec.name} has a description`)
             check(
@@ -62,7 +67,7 @@ export function toolsConformance(
           const conversationId = setup.conversationId ?? 'c1'
           const listed = await outcome(setup.tools.list(conversationId))
           check(listed.ok, `the list failed: ${JSON.stringify(listed)}`)
-          const spec = listed.value.find((t) => t.name === setup.call.tool)
+          const spec = listedTools(listed.value).find((t) => t.name === setup.call.tool)
           check(spec !== undefined, `${setup.call.tool} is listed`)
           const ran = await outcome(
             setup.tools.run({
