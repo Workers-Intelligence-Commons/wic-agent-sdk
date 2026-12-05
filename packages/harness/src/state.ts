@@ -1,0 +1,139 @@
+// The state of a conversation, a pure function of its journal.
+
+import type { CallMode, Item, ItemOf, PermissionAnswer } from './journal.ts'
+
+export type CallState = {
+  callId: string
+  tool: string
+  input: unknown
+  mode: CallMode
+  /** Identifier of the `tool_call` item. */
+  itemId: string
+  /** `unchecked` until the permissions port answers. */
+  permission: 'unchecked' | PermissionAnswer['answer']
+  /** Time of the last `pending` answer or `tool_running` item: a wait starts there. */
+  waitingSince?: string
+  running: boolean
+  /** What the provider has received for the call. */
+  result: 'none' | 'receipt' | 'final'
+  /** Whether the outcome of a background call has arrived. */
+  outcome: boolean
+}
+
+export type State = {
+  items: Item[]
+  opened?: ItemOf<'opened'>
+  lastId: string | null
+  calls: CallState[]
+  /** Whether the last item that counts asks for a model response. */
+  needsAnswer: boolean
+  /** Model responses since the last message, context, agent message or resume. */
+  modelCalls: number
+  /** The last model call failed, and nothing since asked for a new one. */
+  failed: boolean
+  /** Identifier of the last message, context or agent message: what triggered the turn. */
+  triggerId?: string
+}
+
+export const emptyState: State = {
+  items: [],
+  lastId: null,
+  calls: [],
+  needsAnswer: false,
+  modelCalls: 0,
+  failed: false,
+}
+
+const isModelOutput = (item: Item | undefined) =>
+  item?.kind === 'text' || item?.kind === 'reasoning' || item?.kind === 'tool_call'
+
+function updateCall(state: State, callId: string, change: (call: CallState) => CallState): State {
+  return { ...state, calls: state.calls.map((c) => (c.callId === callId ? change(c) : c)) }
+}
+
+function apply(state: State, item: Item): State {
+  const previous = state.items[state.items.length - 1]
+  const s: State = { ...state, items: [...state.items, item], lastId: item.id }
+  switch (item.kind) {
+    case 'opened':
+      return { ...s, opened: item }
+    case 'message':
+    case 'context':
+    case 'agent_message':
+      return { ...s, needsAnswer: true, modelCalls: 0, failed: false, triggerId: item.id }
+    case 'resumed':
+      return { ...s, needsAnswer: true, modelCalls: 0, failed: false }
+    case 'text':
+    case 'reasoning':
+    case 'tool_call': {
+      const counted: State = {
+        ...s,
+        needsAnswer: false,
+        failed: false,
+        modelCalls: isModelOutput(previous) ? s.modelCalls : s.modelCalls + 1,
+      }
+      if (item.kind !== 'tool_call') return counted
+      const call: CallState = {
+        callId: item.callId,
+        tool: item.tool,
+        input: item.input,
+        mode: item.mode,
+        itemId: item.id,
+        permission: 'unchecked',
+        running: false,
+        result: 'none',
+        outcome: false,
+      }
+      return { ...counted, calls: [...counted.calls, call] }
+    }
+    case 'permission':
+      return updateCall(s, item.callId, (c) => ({
+        ...c,
+        permission: item.answer,
+        ...(item.answer === 'pending' ? { waitingSince: item.at } : {}),
+      }))
+    case 'tool_running':
+      return updateCall(s, item.callId, (c) => ({ ...c, running: true, waitingSince: item.at }))
+    case 'tool_result':
+      return updateCall({ ...s, needsAnswer: true }, item.callId, (c) => ({
+        ...c,
+        running: item.receipt === true && c.running,
+        result: item.receipt ? 'receipt' : 'final',
+      }))
+    case 'tool_outcome':
+      return updateCall({ ...s, needsAnswer: true }, item.callId, (c) => ({
+        ...c,
+        running: false,
+        outcome: true,
+      }))
+    case 'interrupted':
+      return { ...s, needsAnswer: false, failed: false }
+    case 'model_failed':
+      return {
+        ...s,
+        needsAnswer: false,
+        failed: true,
+        modelCalls: s.modelCalls + 1,
+      }
+    case 'compacted':
+      return s
+  }
+}
+
+/** Adds items to a state, as if the journal had held them from the start. */
+export function extend(state: State, items: readonly Item[]): State {
+  return items.reduce(apply, state)
+}
+
+/** The state of a conversation, rebuilt from its journal alone. */
+export function replay(items: readonly Item[]): State {
+  return extend(emptyState, items)
+}
+
+export const findCall = (state: State, callId: string): CallState | undefined =>
+  state.calls.find((c) => c.callId === callId)
+
+/** Calls that still keep something from the model: no result yet, or a background outcome. */
+export function openCalls(state: State): CallState[] {
+  return state.calls.filter((c) => c.result === 'none' || (c.result === 'receipt' && !c.outcome))
+}
