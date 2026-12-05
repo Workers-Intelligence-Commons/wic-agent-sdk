@@ -24,6 +24,11 @@ export type ModelRequest = {
   /** The same list for the whole conversation, so the provider's prompt cache holds. */
   tools: readonly PresentedTool[]
   view: readonly ViewEntry[]
+  /**
+   * The conversation reaches its tools through `search_tools` and `call_tool`. An adapter whose
+   * provider loads tools on demand natively may translate those two tools into that mechanism.
+   */
+  toolSearch: boolean
   /** One of the levels the model states, or none when the person chose none. */
   reasoning?: ReasoningLevel
 }

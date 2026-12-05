@@ -281,6 +281,7 @@ export const run = (
             conversationId,
             instructions,
             tools: opened?.tools ?? [],
+            toolSearch: opened?.toolMode === 'open',
             view: [...step.view, summaryRequest],
           })
           if ('failure' in answer) {
@@ -301,6 +302,7 @@ export const run = (
             conversationId,
             instructions,
             tools: step.tools,
+            toolSearch: opened?.toolMode === 'open',
             view: step.view,
             ...(reasoning ? { reasoning } : {}),
           })

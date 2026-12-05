@@ -3,6 +3,7 @@
 
 import { Cause, Context, Effect, Stream } from 'effect'
 
+import { combineTools } from './combine.ts'
 import type { Input } from './decide.ts'
 import { type HarnessConfig, type HarnessEvent, replayConversation, send } from './engine.ts'
 import {
@@ -38,6 +39,11 @@ import type { ToolSpec } from './tools.ts'
 export type HarnessOptions = HarnessConfig & {
   model: ModelPort
   tools: ToolsPort
+  /**
+   * Skills, for example from `skillsKit` of the `./skills` entry point: their list follows the
+   * instructions, and their tool joins the application's tools.
+   */
+  skills?: { instructions: string; tools: ToolsPort }
   permissions: PermissionsPort
   journal: JournalPort
 }
@@ -69,9 +75,11 @@ function failureOf<E>(cause: Cause.Cause<E>): E | AdapterCrashed {
 }
 
 export function createHarness(options: HarnessOptions): Harness {
-  const { model, tools, permissions, journal, ...config } = options
+  const { model, tools, skills, permissions, journal, ...base } = options
+  const instructions = [base.instructions, skills?.instructions].filter(Boolean).join('\n\n')
+  const config: HarnessConfig = { ...base, ...(instructions ? { instructions } : {}) }
   const context = Context.make(Model, model).pipe(
-    Context.add(Tools, tools),
+    Context.add(Tools, skills ? combineTools(tools, skills.tools) : tools),
     Context.add(Permissions, permissions),
     Context.add(Journal, journal),
   )

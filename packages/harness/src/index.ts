@@ -48,3 +48,4 @@ export {
   toolsFromPromise,
 } from './harness.ts'
 export { memoryJournal } from './memory.ts'
+export { combineTools } from './combine.ts'
