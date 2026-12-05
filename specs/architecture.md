@@ -1,0 +1,181 @@
+# WIC Agent SDK architecture
+
+WIC Agent SDK is the harness that runs AI agents, with the default implementations around it. Applications build on it to let people talk to agents from any client, on any machine they own, with tools, skills and MCP servers shared between all of them. This document is the target architecture of the SDK. The applications are designed apart, and Wica is the first of them.
+
+## Who it serves
+
+The SDK serves applications, and through them a heavy user and a casual one. The same application serves both, and each consumes only the resources they use.
+
+The heavy user has several servers and several MCP servers, which they configure once for all their machines. They open either a desktop application, which is both an interface and an environment the agents run on, or a browser that reaches every environment online. They keep permanent agents with timers and notifications, for example one per project, one for personal paperwork and one that maintains a codebase. They give an agent an instruction and discuss it with the agent. The agent then delegates to a sub-agent, which works in an environment where it finds the code, writes it and commits it. The agents reach the user's Notion through an MCP server connected at the hub. Everything is encrypted.
+
+The casual user has a website, connects two or three MCP servers and talks to a single agent, without delegation, for example to get a summary of their last email.
+
+Clients come in several kinds: a browser, a desktop application built on Electron, a command line, and an editor through ACP. They share one logic.
+
+An application built on the SDK can be self-hosted without any external service. Adapters for external services exist for whoever wants them. The first public release of Wica runs on Cloudflare and uses what Cloudflare offers, so the SDK runs on Cloudflare Workers.
+
+## Two subjects
+
+The harness does the agent work, and the applications decide everything else. The harness calls the model, presents the tools, parses and validates the arguments of each call, routes each call to where it runs, and handles skills, MCP, compaction and several model providers. The applications decide how conversations are stored, when they run and who talks to them.
+
+This repository holds the harness and its default implementations. The applications live in their own repositories and depend on the published SDK.
+
+## The harness
+
+### One modular package
+
+The harness is one package, with one entry point per part, so that code which does not import a part does not load it. It holds the decision logic, `send` and `replay`, the permissions with a default implementation built from rules, MCP, skills and the codecs that turn the journal into provider formats. Launching a local MCP server over stdio depends on Node, so it has its own entry point. Its decision logic is pure TypeScript, while every side effect goes through a port whose adapter is written with Effect. An adapter written by someone else can still be a plain `async` function, and the harness wraps it itself, for example with `Effect.tryPromise`.
+
+The harness offers two entry points that do the same thing. One is written with Effect. The other uses promises and async iterables, and returns failures as tagged values instead of throwing them, for example `{ _tag: 'ModelFailed', … }`. Tests and checks keep the two aligned.
+
+The decision logic uses no Effect. Each port is an Effect service with a closed set of tagged failures. When a promise-based adapter throws something unexpected, the wrapper turns it into one generic tagged failure, the adapter crashed, which keeps the cause.
+
+The harness is built on Effect 4. Its public API exposes no module that Effect marks as unstable, because those can break in a minor release.
+
+### Contract
+
+An application creates the harness once, then sends it inputs.
+
+```
+const harness = createHarness({
+  model,         // port: streams a response, states its context size and reasoning levels
+  tools,         // a fixed list, or tools added later through search and call
+  skills,
+  instructions,
+  permissions,   // port: allow, deny with a reason, or pending
+  limits,        // budgets: model calls, result size
+  journal,       // port: the items of a conversation
+})
+
+harness.send(conversationId, input)  →  a stream of events, then a final state
+```
+
+The inputs form a closed list:
+
+- a message from the person;
+- context injected by the application, as system or as user, with its trust level;
+- a message from another agent;
+- the outcome of an earlier tool call: its result, or the decision on its pending permission;
+- an interruption;
+- a request to resume, after a wake-up or after a turn that ran out of budget.
+
+Every input carries the current time.
+
+The output is a stream of the items written and the text as it streams. It ends with a final state that says what the harness waits for:
+
+- nothing, the task is done;
+- the outcome of given tool calls;
+- a call back, because the work is not finished;
+- a deadline, after which the application sends a timeout input.
+
+The application reads the final state and decides what happens next, for example a wake-up, a notification or nothing.
+
+The harness holds nothing in memory between two calls to `send`, because a tool call or a permission can wait for hours and a Cloudflare Worker keeps nothing between two requests. Each call therefore rebuilds the state from the journal, does its work, writes and ends.
+
+### Deterministic and replayable
+
+The state of a conversation is a pure function of its journal. Replaying the journal gives the same state, without calling the model or any tool again, because their results are in the journal. The harness exposes this function, `replay(journal) → state`, for introspection and to check that storage holds everything.
+
+The harness never reads the clock. Instead, time enters with each input, and a deadline leaves in the final state. Identifiers are computed from content.
+
+A model is not guaranteed to give the same answer twice. So determinism covers the state rebuilt from the journal, not a new model call.
+
+This design is event sourcing, and the closest prior work is durable execution, as in Temporal, Restate and DBOS. In their terms, a model call and a tool run are activities whose results are recorded.
+
+### Concurrency
+
+The journal accepts a write only if the item the write names as the last one is still the last one. When someone else wrote in between, the write fails with a conflict, and the turn that lost stops without writing. The journal port therefore needs three or four operations. An application can also guarantee that one turn runs at a time, which a Durable Object does by itself.
+
+### Tools
+
+Every tool call is asynchronous, and it ends in one of two ways. An awaited call returns its result, and the agent waits for it however long it takes. A background call returns a receipt at once, the agent goes on with its turn, and the outcome arrives later as an input appended to the conversation. A tool definition declares which ways the tool supports, and when it supports both, the model chooses at each call. The application writes the tool definitions, so it decides what the model can choose.
+
+When an awaited call lasts longer than a call to `send`, the harness writes its state and ends, and the outcome resumes it as an input. That is how the harness stays without memory, and it changes nothing in how a call is reasoned about.
+
+A tool on a remote environment, a tool that an editor runs through ACP, a question to the person and a delegation to a sub-agent are all tool calls whose outcome arrives as an input, so the harness treats them the same way. The harness draws no line between tools that run on a server and tools that run on a client, and no tool talks to the person through a channel of its own.
+
+A tool carries annotations, such as destructive or open world, which the permissions port reads. A tool also carries free metadata, for example where it comes from (plain, MCP, delegation). The application sets that metadata, and the harness carries it without reading it.
+
+A conversation offers tools in two modes, which the application chooses when it creates the conversation. In the first mode, the application declares a fixed tool list, and that list is immutable for the life of the conversation. In the second mode, tools can be added later, by the application or by the model according to the context. The harness then presents two fixed tools, one that searches for a tool and returns its description, and one that calls a tool by name with its arguments. The tool list sent to the model stays the same in both modes, so the prompt cache holds with every provider.
+
+Some providers can load tools on demand natively, for example Anthropic with `defer_loading` and its tool search tool. Using that mechanism lives only in the adapter of that provider, which translates the two fixed tools into it. The harness knows at most one boolean about it.
+
+### Free text and `say`
+
+A conversation sets what the assistant's free text is. In the direct mode, free text is shown to the person. In the private mode, free text is a private thought, and only what the agent passes to the `say` tool reaches the person. The private mode serves autonomous agents, which think in free text and speak only when they decide to. The harness provides `say` itself, and only to conversations in the private mode.
+
+### Metadata
+
+Every item carries free metadata in `meta`. It belongs to the application. It is never sent to the model, and the harness neither reads nor writes it. The harness keeps its own state in typed fields instead.
+
+### Prompt cache
+
+Outside compaction, what was already sent to a provider never changes, because the harness only appends. For the length of a conversation:
+
+- the instructions and the tool list stay the same, because they open every request;
+- injected context goes at the end, as a message, never into the instructions;
+- the instructions hold no date;
+- opaque reasoning data from a provider goes back to it unchanged;
+- metadata can change at any time, because it is never sent.
+
+Compaction is the only deliberate break of the cache, so the harness compacts rarely and in large ranges.
+
+A test checks this rule: in every conversation, request n + 1 starts with request n, except right after a compaction.
+
+### Compaction and context size
+
+The harness knows the context size of the model it calls, from the model port, and compacts before the request exceeds it. Compaction changes what is sent to the model but never deletes from the journal. An agent can therefore look back at what came before a compaction, through a tool the application provides that reads the journal.
+
+### Authentication
+
+The harness and its adapters never authenticate. Every adapter that reaches the network, a model adapter or an MCP connection, receives a `fetch` function from the application. That function adds the key, refreshes and replays an OAuth token, signs the request, or uses a client certificate. Signing in, redirections and consent belong to the application, whatever the method.
+
+### Permissions
+
+Every tool call goes through the permissions port before it runs. The port answers allow, deny with a reason, or pending. A denial goes back to the model as the result of the call, with its reason. A pending permission follows the way of its call. An awaited call waits for the decision. A background call returns a receipt that says the call waits for permission, and the decision arrives later as an input. The harness does not know who decides: the person, a rule, or the parent agent. It records where the decision came from.
+
+The port decides from the call and its context: the tool, its annotations, its metadata, its input, the conversation that calls it and the trust of what triggered the turn. The harness knows no rule. A separate package provides a default implementation built from rules, and an application can replace it.
+
+The harness has no notion of a conversation being running or stopped. A conversation exists for the harness only during a call to `send`. Whether a conversation is active or stopped is the application's state.
+
+### Protocols
+
+The harness and its adapters support the protocols built around agents in recent years. Each one covers one boundary.
+
+| Boundary           | Protocols                                                               |
+| ------------------ | ----------------------------------------------------------------------- |
+| Harness and tools  | MCP, with OAuth 2.1 and dynamic client registration for its credentials |
+| Harness and models | Open Responses, and each provider's API                                 |
+| Clients and agents | ACP for editors, AG-UI for web interfaces                               |
+| Agents and agents  | A2A                                                                     |
+| Instructions       | Agent Skills, AGENTS.md                                                 |
+
+## Packages
+
+The packages sit on tiers. A package of a lower tier never depends on one of a higher tier.
+
+The SDK is published under the Apache-2.0 license.
+
+| Package                     | Role                                                                                                                                |
+| --------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
+| **Harness**                 |                                                                                                                                     |
+| `harness`                   | The agent work: decision, `send`, `replay`, permissions, MCP, skills, codecs, `say`.                                                |
+| `model-pi`                  | Model adapter for hosted providers, on the pi-ai library, with their native mechanisms.                                             |
+| `model-compat`              | Model adapter for Open Responses services, such as wic-serving.                                                                     |
+| `question-tools`            | The `ask_user` tool, which asks the person a question.                                                                              |
+| `testing`                   | Fake models, fake tools, and conformance tests for every port. It uses only the public API of `harness`.                            |
+| **Default implementations** |                                                                                                                                     |
+| `lineage`                   | The supervision tree: tools to create, stop, message and ask a conversation, its permission rules and its budget.                   |
+| `acp`                       | Exposes any harness as an ACP agent that an editor launches. Built directly on the harness; the editor side is left to each editor. |
+
+The SDK ships no tool that acts on a machine, such as files or a terminal. A harness built with the SDK acts on the world only through the tools the application gives it.
+
+### Lineage
+
+Lineage is not part of the harness. The `lineage` package provides it, as a default implementation that applications can use. It relates conversations as a supervision tree, where a parent can stop its children and stopping a parent stops its whole subtree. Conversations in a tree can send each other messages and ask each other questions.
+
+The package works through tools and permissions only. Creating a child, stopping a conversation, sending it a message and asking it a question are tools, and a question or a delegation can run as an awaited or a background call, like any other tool. Its permission rules decide who may call them on whom, for example that a conversation cannot stop its sibling or its parent, because the application knows which conversation is a child of which. A message from another agent enters the target conversation as an input whose origin is that agent, with the trust given to it. The package keeps a budget per tree, and its rules deny messages between agents once the budget is spent, so that agents that answer each other cannot loop without end.
+
+## Open questions
+
+- What Effect 4 costs in bundle size on Workers, to be measured on a real build.

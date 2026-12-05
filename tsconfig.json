@@ -1,0 +1,11 @@
+{
+  // Package sources outside node.ts see only web-standard globals, the ones Cloudflare Workers and
+  // browsers share.
+  "extends": "./tsconfig.base.json",
+  "compilerOptions": {
+    "lib": ["ES2023", "WebWorker"],
+    "types": []
+  },
+  "include": ["packages/*/src"],
+  "exclude": ["packages/*/src/**/node.ts"]
+}

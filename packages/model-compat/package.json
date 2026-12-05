@@ -1,0 +1,13 @@
+{
+  "name": "@workers-intelligence-commons/model-compat",
+  "version": "0.0.0",
+  "license": "Apache-2.0",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@workers-intelligence-commons/harness": "workspace:*",
+    "effect": "4.2.0"
+  }
+}

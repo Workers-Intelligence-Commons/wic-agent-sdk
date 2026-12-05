@@ -1,0 +1,9 @@
+{
+  // Tests and node.ts entry points run on Bun or Node and may use their APIs.
+  "extends": "./tsconfig.base.json",
+  "compilerOptions": {
+    "lib": ["ES2023"],
+    "types": ["bun"]
+  },
+  "include": ["packages/*/test", "packages/*/src/**/node.ts"]
+}

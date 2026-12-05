@@ -1,0 +1,16 @@
+{
+  "name": "@workers-intelligence-commons/acp",
+  "version": "0.0.0",
+  "license": "Apache-2.0",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./node": "./src/node.ts"
+  },
+  "dependencies": {
+    "@agentclientprotocol/sdk": "2.2.0",
+    "@workers-intelligence-commons/harness": "workspace:*",
+    "@workers-intelligence-commons/question-tools": "workspace:*",
+    "effect": "4.2.0"
+  }
+}

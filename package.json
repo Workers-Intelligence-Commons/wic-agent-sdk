@@ -1,0 +1,25 @@
+{
+  "name": "wic-agent-sdk",
+  "private": true,
+  "license": "Apache-2.0",
+  "workspaces": [
+    "packages/*"
+  ],
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json && tsc -p tsconfig.bun.json",
+    "lint": "oxlint --deny-warnings",
+    "fmt": "oxfmt",
+    "fmt:check": "oxfmt --check",
+    "test": "bun test",
+    "boundaries": "depcruise packages --config .dependency-cruiser.cjs",
+    "ready": "bun run typecheck && bun run lint && bun run fmt:check && bun run test && bun run boundaries"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.4.5",
+    "dependency-cruiser": "^18.9.0",
+    "oxfmt": "^0.81.0",
+    "oxlint": "^1.96.0",
+    "typescript": "^6"
+  }
+}
