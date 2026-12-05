@@ -64,6 +64,10 @@ type Services = Model | Tools | Permissions | Journal
 
 const textParts = (t: string): Part[] => [{ type: 'text', text: t }]
 
+/** Characters that open every request of a conversation: its instructions and its tool list. */
+const prefixOf = (opened: State['opened']) =>
+  (opened?.instructions ?? '').length + JSON.stringify(opened?.tools ?? []).length
+
 /**
  * Handles one input of a conversation. Every event goes through `emit`, the final state last;
  * a failure ends the call without a final state, and the journal keeps what was written before it.
@@ -89,15 +93,20 @@ export const run = (
      */
     const limitsOf = (opened: State['opened']): Limits => {
       const set = config.limits ?? {}
-      const prefix =
-        (opened?.instructions ?? '').length + JSON.stringify(opened?.tools ?? []).length
-      const compactAbove = compactionThreshold(model.contextSize, prefix, set.compactAbove)
+      const compactAbove = compactionThreshold(
+        model.contextSize,
+        prefixOf(opened),
+        set.compactAbove,
+      )
       return {
         ...set,
         compactAbove,
         resultChars: set.resultChars ?? Math.max(1, Math.floor(compactAbove / 2)),
       }
     }
+    /** Characters of view the model's context holds, whatever compaction threshold is set. */
+    const roomOf = (opened: State['opened']) =>
+      compactionThreshold(model.contextSize, prefixOf(opened), undefined)
 
     const write = (items: readonly Item[]) =>
       Effect.gen(function* () {
@@ -173,7 +182,7 @@ export const run = (
       const instructions = opened?.instructions ?? ''
       const toolMode = opened?.toolMode ?? 'fixed'
       const limits = limitsOf(opened)
-      const step = next(state, at, limits)
+      const step = next(state, at, limits, roomOf(opened))
       const before = state.lastId
       switch (step.type) {
         case 'finish':
@@ -202,8 +211,10 @@ export const run = (
         }
         case 'run_tool': {
           const call = step.call
+          let limitMs: number | undefined
           const outcome: ToolRun | ToolFailure = yield* Effect.gen(function* () {
             const target = yield* resolve(call, toolMode, opened)
+            limitMs = target.spec?.backgroundLimitMs
             if (toolMode === 'open' && call.tool === SEARCH_TOOL.name) {
               const query = (call.input as { query?: unknown } | null)?.query
               return { type: 'done', output: textParts(searchResult(target.specs, query)) } as const
@@ -235,7 +246,18 @@ export const run = (
               ),
             )
           } else if (outcome.type === 'running') {
-            yield* write(record(state, { type: 'tool_running', callId: call.callId, at }, limits))
+            yield* write(
+              record(
+                state,
+                {
+                  type: 'tool_running',
+                  callId: call.callId,
+                  ...(limitMs !== undefined ? { limitMs } : {}),
+                  at,
+                },
+                limits,
+              ),
+            )
           } else {
             yield* write(
               record(

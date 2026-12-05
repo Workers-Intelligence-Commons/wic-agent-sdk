@@ -58,6 +58,12 @@ export type ToolSpec = {
   annotations?: ToolAnnotations
   /** Free data set by the application, such as where the tool comes from. */
   meta?: Meta
+  /**
+   * How long a background call of this tool may run, in milliseconds, before it fails. Without
+   * it, a running background call has no deadline. The harness's `waitMs` limit does not apply to
+   * it.
+   */
+  backgroundLimitMs?: number
 }
 
 /** A tool as the model sees it. */
@@ -95,14 +101,18 @@ export type ItemBody =
       specs: ToolSpec[]
     }
   | { kind: 'message'; parts: Part[]; reasoning?: ReasoningLevel }
-  | { kind: 'context'; role: 'system' | 'user'; trust: Trust; parts: Part[] }
+  /** With `defer`, the context waits for the next model call instead of starting a turn. */
+  | { kind: 'context'; role: 'system' | 'user'; trust: Trust; parts: Part[]; defer?: true }
   | { kind: 'agent_message'; agent: string; trust: Trust; parts: Part[] }
   | { kind: 'text'; text: string }
   | { kind: 'reasoning'; text?: string; opaque?: { provider: string; data: unknown } }
   | { kind: 'tool_call'; callId: string; tool: string; input: unknown; mode: CallMode }
   | ({ kind: 'permission'; callId: string } & PermissionAnswer)
-  /** The call was handed to where it runs, and its outcome arrives later as an input. */
-  | { kind: 'tool_running'; callId: string }
+  /**
+   * The call was handed to where it runs, and its outcome arrives later as an input. `deadline` is
+   * when a running background call fails, from its tool's `backgroundLimitMs`.
+   */
+  | { kind: 'tool_running'; callId: string; deadline?: string }
   /**
    * What the provider receives for a call: the result of an awaited call, or the receipt of a
    * background one.

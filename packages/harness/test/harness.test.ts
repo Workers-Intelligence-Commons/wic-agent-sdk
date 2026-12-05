@@ -517,6 +517,23 @@ describe('background calls', () => {
     expect(w.runs).toHaveLength(1)
     expectCacheHolds(w.requests)
   })
+
+  test('the limit a tool declares for its background calls becomes their deadline', async () => {
+    const w = world({
+      tools: [{ ...job, backgroundLimitMs: 3_600_000 }],
+      model: (_, n) => (n === 0 ? call('k1', 'job') : say('Started')),
+      tool: () => ({ type: 'running' }),
+      options: { limits: { waitMs: 60_000 } },
+    })
+    const start = await w.send(hello)
+    const running = last(w.items(), 'tool_running')
+    const at = Date.parse(running?.at ?? '')
+    expect(running?.deadline).toBe(new Date(at + 3_600_000).toISOString())
+    expect(finalOf(start)).toEqual({
+      type: 'final',
+      final: { type: 'deadline', at: running?.deadline ?? '', callIds: ['k1'] },
+    })
+  })
 })
 
 describe('pending permissions', () => {
@@ -905,6 +922,35 @@ describe('one long turn', () => {
     expect(deltas).not.toContain('SUMMARY')
     expect(deltas).not.toContain('MMARY')
     expect(journalViolations(w.items())).toEqual([])
+  })
+
+  test('a turn that alone exceeds the model’s context ends with context_exceeded, without a model call', async () => {
+    const w = world({
+      contextSize: 400,
+      tools: [],
+      options: { instructions: '' },
+      model: () => say('Hi'),
+    })
+    const events = await w.send({
+      type: 'message',
+      parts: [{ type: 'text', text: 'x'.repeat(2000) }],
+    })
+    expect(finalOf(events)).toEqual({ type: 'final', final: { type: 'context_exceeded' } })
+    expect(w.requests).toHaveLength(0)
+  })
+
+  test('a compaction threshold set below the context does not end a turn that still fits', async () => {
+    const w = world({
+      contextSize: 400,
+      tools: [],
+      options: { instructions: '', limits: { compactAbove: 100 } },
+      model: () => say('Hi'),
+    })
+    const events = await w.send({
+      type: 'message',
+      parts: [{ type: 'text', text: 'x'.repeat(300) }],
+    })
+    expect(finalOf(events)).toEqual({ type: 'final', final: { type: 'done' } })
   })
 
   test('with no limit set, a result keeps at most half of what the view may hold', async () => {

@@ -24,12 +24,16 @@ import {
   withoutBackground,
 } from './tools.ts'
 import { inputErrors } from './validate.ts'
-import { compactionRange, modelView, type ViewEntry } from './view.ts'
+import { compactionRange, modelView, type ViewEntry, viewSize } from './view.ts'
 
 /** The closed list of what an application sends to a conversation. */
 export type InputBody =
   | { type: 'message'; parts: Part[]; reasoning?: ReasoningLevel }
-  | { type: 'context'; role: 'system' | 'user'; trust: Trust; parts: Part[] }
+  /**
+   * With `defer`, the context is written without starting a turn: it reaches the model with the
+   * next call, whatever starts it.
+   */
+  | { type: 'context'; role: 'system' | 'user'; trust: Trust; parts: Part[]; defer?: boolean }
   | { type: 'agent_message'; agent: string; trust: Trust; parts: Part[] }
   /**
    * `trust` is that of whoever produced the outcome, such as another agent's answer; it becomes the
@@ -79,7 +83,10 @@ export type Limits = {
   modelCalls?: number
   /** Characters of text kept from a tool result or outcome. */
   resultChars?: number
-  /** How long a call may wait for a permission or an outcome before it fails. */
+  /**
+   * How long a call may wait for a permission decision, or an awaited call for its outcome, before
+   * it fails. A running background call has its own deadline, from its tool's `backgroundLimitMs`.
+   */
   waitMs?: number
   /** Size of the model view, in characters, beyond which the past is summarized. */
   compactAbove?: number
@@ -107,8 +114,11 @@ export type Report = (
   | { type: 'model_response'; parts: AssistantPart[]; specs?: readonly ToolSpec[] | undefined }
   | { type: 'model_failed'; error: string }
   | { type: 'tool_done'; callId: string; output: Part[]; isError?: boolean }
-  /** The tool will deliver its outcome later, as an input. */
-  | { type: 'tool_running'; callId: string }
+  /**
+   * The tool will deliver its outcome later, as an input. `limitMs` is how long a background call
+   * may run, from its tool's `backgroundLimitMs`.
+   */
+  | { type: 'tool_running'; callId: string; limitMs?: number }
   | { type: 'summary'; from: string; to: string; summary: string }
 ) & { at: string }
 
@@ -123,6 +133,11 @@ export type FinalState =
   | { type: 'call_back' }
   /** The application sends a `timeout` input at `at` or later, so the waiting calls fail. */
   | { type: 'deadline'; at: string; callIds: string[] }
+  /**
+   * The turn alone no longer fits the model's context, and nothing in it can be summarized. The
+   * application decides what follows, for example an interrupt, or a resume with a larger model.
+   */
+  | { type: 'context_exceeded' }
 
 export type Next =
   | { type: 'write'; items: Item[] }
@@ -243,6 +258,19 @@ export function accept(
     return { failure: { _tag: 'InvalidInput', message: `"${input.at}" is not an ISO 8601 date.` } }
   }
   const conversationId = state.opened?.conversationId ?? conversation.conversationId
+  const clash =
+    !state.opened &&
+    conversation.freeText === 'private' &&
+    conversation.toolMode === 'fixed' &&
+    conversation.tools.some((t) => t.name === SAY_TOOL.name)
+  if (clash && opensConversation(input)) {
+    return {
+      failure: {
+        _tag: 'InvalidInput',
+        message: `In the private mode the harness provides ${SAY_TOOL.name}, so no tool of the fixed list may have that name.`,
+      },
+    }
+  }
   const w = writer(state, conversationId, input.at)
   const open = () => {
     if (state.opened) return
@@ -275,7 +303,13 @@ export function accept(
       })
       break
     case 'context':
-      fromInput({ kind: 'context', role: input.role, trust: input.trust, parts: input.parts })
+      fromInput({
+        kind: 'context',
+        role: input.role,
+        trust: input.trust,
+        parts: input.parts,
+        ...(input.defer ? { defer: true } : {}),
+      })
       break
     case 'agent_message':
       fromInput({
@@ -423,7 +457,14 @@ export function record(state: State, report: Report, limits: Limits = {}): Item[
     case 'tool_running': {
       const call = findCall(state, report.callId)
       if (call?.permission === 'allow' && !call.running && isOpen(call)) {
-        w.add({ kind: 'tool_running', callId: call.callId })
+        const limited = call.mode === 'background' && report.limitMs !== undefined
+        w.add({
+          kind: 'tool_running',
+          callId: call.callId,
+          ...(limited
+            ? { deadline: new Date(Date.parse(report.at) + (report.limitMs ?? 0)).toISOString() }
+            : {}),
+        })
       }
       break
     }
@@ -440,36 +481,47 @@ function reasoningOf(state: State): ReasoningLevel | undefined {
   return message?.kind === 'message' ? message.reasoning : undefined
 }
 
+/**
+ * When an open call fails for lack of an outcome, in milliseconds, or undefined. A running
+ * background call has the deadline its tool set; any other call that waits, for a permission
+ * decision or for an awaited outcome, has `waitMs` from the start of its wait.
+ */
+function deadlineOf(call: CallState, limits: Limits): number | undefined {
+  if (call.mode === 'background' && call.result === 'receipt' && call.running) {
+    return call.deadline === undefined ? undefined : Date.parse(call.deadline)
+  }
+  if (limits.waitMs === undefined || call.waitingSince === undefined) return undefined
+  return Date.parse(call.waitingSince) + limits.waitMs
+}
+
 function waitFor(state: State, limits: Limits): FinalState {
   const open = openCalls(state)
   const callIds = open.map((c) => c.callId)
-  const waitMs = limits.waitMs
-  if (waitMs === undefined) return { type: 'waiting', callIds }
-  const ends = open.flatMap((c) =>
-    c.waitingSince === undefined ? [] : [Date.parse(c.waitingSince) + waitMs],
-  )
+  const ends = open.flatMap((c) => {
+    const end = deadlineOf(c, limits)
+    return end === undefined ? [] : [end]
+  })
   if (ends.length === 0) return { type: 'waiting', callIds }
   return { type: 'deadline', at: new Date(Math.min(...ends)).toISOString(), callIds }
 }
 
 /**
  * The next thing to do in a conversation. The caller does it, appends the items it leads to, and
- * asks again, until a `finish`.
+ * asks again, until a `finish`. `room` is how many characters of view the model's context holds;
+ * a turn that exceeds it with nothing left to summarize ends with `context_exceeded`.
  */
-export function next(state: State, at: string, limits: Limits = {}): Next {
+export function next(state: State, at: string, limits: Limits = {}, room?: number): Next {
   const opened = state.opened
   if (!opened) return { type: 'finish', final: { type: 'done' } }
   const w = writer(state, opened.conversationId, at)
 
-  if (limits.waitMs !== undefined) {
-    const now = Date.parse(at)
-    for (const call of openCalls(state)) {
-      if (call.waitingSince === undefined) continue
-      if (Date.parse(call.waitingSince) + limits.waitMs > now) continue
-      close(w, call, text('No outcome before the deadline.'), true)
-    }
-    if (w.items.length > 0) return { type: 'write', items: w.items }
+  const now = Date.parse(at)
+  for (const call of openCalls(state)) {
+    const end = deadlineOf(call, limits)
+    if (end === undefined || end > now) continue
+    close(w, call, text('No outcome before the deadline.'), true)
   }
+  if (w.items.length > 0) return { type: 'write', items: w.items }
 
   const unknown = state.calls.find(
     (c) => c.result === 'none' && !opened.tools.some((t) => t.name === c.tool),
@@ -479,15 +531,19 @@ export function next(state: State, at: string, limits: Limits = {}): Next {
     return { type: 'write', items: w.items }
   }
 
-  const unchecked = state.calls.find((c) => c.permission === 'unchecked' && c.result === 'none')
-  if (unchecked) return { type: 'check_permission', call: unchecked }
-
+  // `say` is the harness's own and asks no permission: what it says is already in the journal.
   const isSay = (c: CallState) => opened.freeText === 'private' && c.tool === SAY_TOOL.name
-  const said = state.calls.find((c) => isSay(c) && c.permission === 'allow' && c.result === 'none')
+  const said = state.calls.find(
+    (c) =>
+      isSay(c) && c.result === 'none' && (c.permission === 'unchecked' || c.permission === 'allow'),
+  )
   if (said) {
     close(w, said, text('Said.'), false)
     return { type: 'write', items: w.items }
   }
+
+  const unchecked = state.calls.find((c) => c.permission === 'unchecked' && c.result === 'none')
+  if (unchecked) return { type: 'check_permission', call: unchecked }
 
   const runnable = state.calls.find(
     (c) =>
@@ -506,15 +562,18 @@ export function next(state: State, at: string, limits: Limits = {}): Next {
   if (state.needsAnswer) {
     if (budgetSpent(state, limits)) return { type: 'finish', final: { type: 'call_back' } }
     const range = compactionRange(state.items, limits.compactAbove)
+    const view = modelView(state.items)
     if (range) {
-      const view = modelView(state.items)
       const end = view.findIndex((e) => e.kind !== 'summary' && e.id === range.to)
       return { type: 'summarize', ...range, view: view.slice(0, end + 1) }
+    }
+    if (room !== undefined && viewSize(view) > room) {
+      return { type: 'finish', final: { type: 'context_exceeded' } }
     }
     const reasoning = reasoningOf(state)
     return {
       type: 'call_model',
-      view: modelView(state.items),
+      view,
       tools: opened.tools,
       ...(reasoning ? { reasoning } : {}),
     }

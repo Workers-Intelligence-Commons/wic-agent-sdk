@@ -53,7 +53,7 @@ harness.send(conversationId, input)  →  a stream of events, then a final state
 The inputs form a closed list:
 
 - a message from the person;
-- context injected by the application, as system or as user, with its trust level;
+- context injected by the application, as system or as user, with its trust level. Context may also be written without starting a turn: it then reaches the model with the next call;
 - a message from another agent;
 - the outcome of an earlier tool call: its result, or the decision on its pending permission;
 - an interruption;
@@ -67,7 +67,8 @@ The output is a stream of the items written and the text as it streams. It ends 
 - nothing, the task is done;
 - the outcome of given tool calls;
 - a call back, because the work is not finished;
-- a deadline, after which the application sends a timeout input.
+- a deadline, after which the application sends a timeout input;
+- a decision from the application, because the turn alone exceeds the model's context (context exceeded).
 
 The application reads the final state and decides what happens next, for example a wake-up, a notification or nothing.
 
@@ -97,6 +98,8 @@ A tool run happens at least once. The harness writes the outcome of a call after
 
 A tool on a remote environment, a tool that an editor runs through ACP, a question to the person and a delegation to a sub-agent are all tool calls whose outcome arrives as an input, so the harness treats them the same way. The harness draws no line between tools that run on a server and tools that run on a client, and no tool talks to the person through a channel of its own.
 
+A call that waits has a deadline. The wait limit, which the application sets, applies to a call waiting for a permission decision and to an awaited call waiting for its outcome. A background call that is running has its own deadline, which its tool declares, or none. Past its deadline, a call fails, and the model sees that failure as its outcome.
+
 A tool carries annotations, such as destructive or open world, which the permissions port reads. A tool also carries free metadata, for example where it comes from (plain, MCP, delegation). The application sets that metadata, and the harness carries it without reading it.
 
 A conversation offers tools in two modes, which the application chooses when it creates the conversation. In the first mode, the application declares a fixed tool list, and that list is immutable for the life of the conversation. In the second mode, tools can be added later, by the application or by the model according to the context. The harness then presents two fixed tools, one that searches for a tool and returns its description, and one that calls a tool by name with its arguments. The tool list sent to the model stays the same in both modes, so the prompt cache holds with every provider.
@@ -105,7 +108,7 @@ Some providers can load tools on demand natively, for example Anthropic with `de
 
 ### Free text and `say`
 
-A conversation sets what the assistant's free text is. In the direct mode, free text is shown to the person. In the private mode, free text is a private thought, and only what the agent passes to the `say` tool reaches the person. The private mode serves autonomous agents, which think in free text and speak only when they decide to. The harness provides `say` itself, and only to conversations in the private mode.
+A conversation sets what the assistant's free text is. In the direct mode, free text is shown to the person. In the private mode, free text is a private thought, and only what the agent passes to the `say` tool reaches the person. The private mode serves autonomous agents, which think in free text and speak only when they decide to. The harness provides `say` itself, and only to conversations in the private mode. A call to `say` does not go through the permissions port: what it says is already in the journal, and the application decides what reaches the person. In the private mode, a fixed tool list may not hold a tool of its own named `say`, and the conversation is refused when it opens.
 
 ### Metadata
 
@@ -127,7 +130,7 @@ A test checks this rule: in every conversation, request n + 1 starts with reques
 
 ### Compaction and context size
 
-The harness knows the context size of the model it calls, from the model port, and compacts before the request exceeds it. Compaction changes what is sent to the model but never deletes from the journal. An agent can therefore look back at what came before a compaction, through a tool the application provides that reads the journal.
+The harness knows the context size of the model it calls, from the model port, and compacts before the request exceeds it. A turn that alone exceeds the context, with nothing before it left to summarize, ends with the context exceeded final state, and the application decides what follows, for example an interruption or a larger model. Compaction changes what is sent to the model but never deletes from the journal. An agent can therefore look back at what came before a compaction, through a tool the application provides that reads the journal.
 
 ### Authentication
 

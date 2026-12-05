@@ -89,7 +89,8 @@ function conversation(answers: AssistantPart[][], options: Partial<HarnessOption
     }),
     permissions: rulesPermissions({
       rules: [
-        { tool: 'say', answer: 'allow', name: 'say' },
+        // Never asked: `say` does not go through the permissions port.
+        { tool: 'say', answer: 'deny', reason: 'say must not reach the port', name: 'say' },
         { annotations: { destructiveHint: true }, answer: 'pending' },
         { answer: 'allow', name: 'default' },
       ],
@@ -228,7 +229,7 @@ describe('prompt cache', () => {
 })
 
 describe('say', () => {
-  test('in the private mode, say is answered by the harness and goes through the permissions port', async () => {
+  test('in the private mode, say is answered by the harness without the permissions port', async () => {
     const c = conversation([
       [text('private thought'), call('s1', 'say', { text: 'Hello' })],
       [text('')],
@@ -242,9 +243,6 @@ describe('say', () => {
     expect(items.find((i) => i.kind === 'tool_result')).toMatchObject({
       output: [{ text: 'Said.' }],
     })
-    expect(items.find((i) => i.kind === 'permission')).toMatchObject({
-      answer: 'allow',
-      decidedBy: 'say',
-    })
+    expect(items.some((i) => i.kind === 'permission')).toBe(false)
   })
 })

@@ -27,8 +27,11 @@ export type World = {
   /** Answers each model call; `{ error }` makes the call fail. */
   model: (request: Request, n: number) => AssistantPart[] | { error: string }
   permission?: (call: CallState) => PermissionAnswer
-  /** Runs a tool; `later` means its outcome arrives as an input. */
-  tool?: (call: CallState) => { output: Part[]; isError?: boolean } | 'later'
+  /**
+   * Runs a tool; `later` means its outcome arrives as an input, and `limitMs` is how long a
+   * background call may run, as its tool declares.
+   */
+  tool?: (call: CallState) => { output: Part[]; isError?: boolean } | 'later' | { limitMs: number }
 }
 
 export const say = (t: string): AssistantPart[] => [{ type: 'text', text: t }]
@@ -59,7 +62,7 @@ export const either: ToolSpec = {
 
 export function conversation(
   world: World,
-  options: Partial<Conversation> & { limits?: Limits } = {},
+  options: Partial<Conversation> & { limits?: Limits; room?: number } = {},
 ) {
   const settings: Conversation = {
     conversationId: 'c1',
@@ -88,7 +91,7 @@ export function conversation(
     const written: Item[] = [...accepted.items]
     state = extend(state, accepted.items)
     for (let guard = 0; guard < 200; guard++) {
-      const step = next(state, at, limits)
+      const step = next(state, at, limits, options.room)
       let items: Item[]
       if (step.type === 'finish') {
         journal = state.items
@@ -107,7 +110,9 @@ export function conversation(
           state,
           out === 'later'
             ? { type: 'tool_running', callId: step.call.callId, at }
-            : { type: 'tool_done', callId: step.call.callId, ...out, at },
+            : 'limitMs' in out
+              ? { type: 'tool_running', callId: step.call.callId, limitMs: out.limitMs, at }
+              : { type: 'tool_done', callId: step.call.callId, ...out, at },
           limits,
         )
       } else if (step.type === 'summarize') {

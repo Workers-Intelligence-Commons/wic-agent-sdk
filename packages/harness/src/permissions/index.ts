@@ -125,10 +125,7 @@ export function decidePermission(
   }
 }
 
-/**
- * The permissions port answered by rules. In the private free-text mode, `say` is a call like any
- * other, so the rules must allow it for the agent to speak without waiting.
- */
+/** The permissions port answered by rules. */
 export function rulesPermissions(options: RulesOptions): PermissionsPort {
   return { check: (request) => Effect.succeed(decidePermission(options, request)) }
 }

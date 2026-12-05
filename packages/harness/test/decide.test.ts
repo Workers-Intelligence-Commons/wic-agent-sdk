@@ -63,6 +63,36 @@ describe('inputs', () => {
     ).toEqual({ _tag: 'UnknownCall', callId: 'nope' })
   })
 
+  test('deferred context is written without a model call, and reaches the model with the next one', () => {
+    const c = conversation({ model: () => say('Noted') })
+    c.send(hello)
+    const deferred = c.send({
+      type: 'context',
+      role: 'system',
+      trust: 'untrusted',
+      parts: [{ type: 'text', text: 'Working folder: /src' }],
+      defer: true,
+    })
+    expect(deferred.final).toEqual({ type: 'done' })
+    expect(kinds(deferred.written)).toEqual(['context'])
+    expect(c.requests).toHaveLength(1)
+    // It starts no turn, so it gives the turn no trust of its own.
+    expect(c.state.trust).toBe('owner')
+    c.send({ type: 'message', parts: [{ type: 'text', text: 'Where am I?' }] })
+    expect(c.requests[1]?.view.slice(-2)).toMatchObject([
+      { kind: 'context', parts: [{ text: 'Working folder: /src' }] },
+      { kind: 'message' },
+    ])
+  })
+
+  test('deferred context can open a conversation, and still calls no model', () => {
+    const c = conversation({ model: () => say('Hi') })
+    const opened = c.send({ type: 'context', role: 'user', trust: 'owner', parts: [], defer: true })
+    expect(opened.final).toEqual({ type: 'done' })
+    expect(kinds(c.journal)).toEqual(['opened', 'context'])
+    expect(c.requests).toHaveLength(0)
+  })
+
   test('a resume with nothing to lift writes nothing', () => {
     const c = conversation({ model: () => say('Hi') })
     c.send(hello)
@@ -343,6 +373,58 @@ describe('final states', () => {
     ).toEqual([])
   })
 
+  test('a running background call has its tool’s own deadline, and the wait limit does not apply', () => {
+    const c = conversation(
+      {
+        model: (_, n) =>
+          n === 0
+            ? [
+                ...callTool('b1', 'job'),
+                ...callTool('b2', 'either', { [BACKGROUND_ARGUMENT]: true }),
+              ]
+            : say('Waiting.'),
+        tool: (call) => (call.callId === 'b1' ? { limitMs: 600_000 } : 'later'),
+      },
+      { limits: { waitMs: 60_000 } },
+    )
+    const start = c.send(hello, '2026-01-01T10:00:00.000Z')
+    // b2's tool set no limit: it may run for good, whatever `waitMs` says.
+    expect(start.final).toEqual({
+      type: 'deadline',
+      at: '2026-01-01T10:10:00.000Z',
+      callIds: ['b1', 'b2'],
+    })
+    const past = c.send({ type: 'timeout' }, '2026-01-01T10:10:00.000Z')
+    expect(last(c.journal, 'tool_outcome')).toMatchObject({ callId: 'b1', isError: true })
+    expect(past.final).toEqual({ type: 'waiting', callIds: ['b2'] })
+  })
+
+  test('an awaited call whose outcome comes later waits under the wait limit', () => {
+    const c = conversation(
+      {
+        model: (_, n) => (n === 0 ? callTool('k1', 'echo') : say('Gave up')),
+        tool: () => ({ limitMs: 600_000 }),
+      },
+      { limits: { waitMs: 60_000 } },
+    )
+    const start = c.send(hello, '2026-01-01T10:00:00.000Z')
+    expect(start.final).toEqual({
+      type: 'deadline',
+      at: '2026-01-01T10:01:00.000Z',
+      callIds: ['k1'],
+    })
+  })
+
+  test('a turn that alone exceeds the context ends with its own final state, and calls no model', () => {
+    const c = conversation({ model: () => say('Hi') }, { limits: { compactAbove: 100 }, room: 100 })
+    const big = c.send({ type: 'message', parts: [{ type: 'text', text: 'x'.repeat(150) }] })
+    expect(big.final).toEqual({ type: 'context_exceeded' })
+    expect(c.requests).toHaveLength(0)
+    // Nothing is written for it: the same journal gives the same answer until something changes.
+    expect(c.send({ type: 'resume' })).toEqual({ final: { type: 'context_exceeded' }, written: [] })
+    expect(kinds(c.send({ type: 'interrupt' }).written)).toEqual(['interrupted'])
+  })
+
   test('a failed model call is recorded, nothing restarts it, and a resume tries again', () => {
     const c = conversation({ model: (_, n) => (n === 0 ? { error: '503' } : say('Back')) })
     expect(c.send(hello).final).toEqual({ type: 'call_back' })
@@ -415,6 +497,15 @@ describe('free text and say', () => {
     expect(c.state.opened?.tools.map((t) => t.name)).toContain('say')
     expect(c.runs).toEqual([])
     expect(textOf(last(c.journal, 'tool_result')?.output ?? [])).toBe('Said.')
+  })
+
+  test('in the private mode, a fixed tool named say is refused when the conversation opens', () => {
+    const c = conversation(
+      { model: () => say('Hi') },
+      { freeText: 'private', tools: [{ ...either, name: 'say' }] },
+    )
+    expect(c.send(hello).failure).toMatchObject({ _tag: 'InvalidInput' })
+    expect(c.journal).toEqual([])
   })
 
   test('in the direct mode, a call to say is a call to an unknown tool', () => {

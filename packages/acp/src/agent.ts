@@ -338,6 +338,8 @@ export function acpAgent(options: AcpAgentOptions): acp.AgentApp {
       if (final === 'interrupted' || signal.aborted) return interrupt()
       // The budget of model calls is spent: the editor decides whether to go on.
       if (final.type === 'call_back') return 'max_turn_requests'
+      // The turn no longer fits the model's context: the editor decides what follows.
+      if (final.type === 'context_exceeded') return 'max_tokens'
       if (final.type === 'done') return 'end_turn'
       // Calls the editor cannot settle get their outcome from the application, after the turn.
       const settled = await settleWaiting(editor, sessionId, session, final.callIds, signal)

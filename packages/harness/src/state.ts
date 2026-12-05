@@ -13,6 +13,8 @@ export type CallState = {
   permission: 'unchecked' | PermissionAnswer['answer']
   /** Time of the last `pending` answer or `tool_running` item: a wait starts there. */
   waitingSince?: string
+  /** When a running background call fails, if its tool set a limit. */
+  deadline?: string
   running: boolean
   /** What the provider has received for the call. */
   result: 'none' | 'receipt' | 'final'
@@ -27,7 +29,7 @@ export type State = {
   calls: CallState[]
   /** Whether the last item that counts asks for a model response. */
   needsAnswer: boolean
-  /** Model responses since the last message, context, agent message or resume. */
+  /** Model responses since the last message, context that does not wait, agent message or resume. */
   modelCalls: number
   /** The last model call failed, and nothing since asked for a new one. */
   failed: boolean
@@ -65,6 +67,8 @@ function apply(state: State, item: Item): State {
     case 'message':
     case 'context':
     case 'agent_message': {
+      // Context that waits for the next model call starts no turn and leaves its trust alone.
+      if (item.kind === 'context' && item.defer) return s
       const trust = item.kind === 'message' ? 'owner' : item.trust
       return { ...s, needsAnswer: true, modelCalls: 0, failed: false, trust }
     }
@@ -100,7 +104,12 @@ function apply(state: State, item: Item): State {
         ...(item.answer === 'pending' ? { waitingSince: item.at } : {}),
       }))
     case 'tool_running':
-      return updateCall(s, item.callId, (c) => ({ ...c, running: true, waitingSince: item.at }))
+      return updateCall(s, item.callId, (c) => ({
+        ...c,
+        running: true,
+        waitingSince: item.at,
+        ...(item.deadline !== undefined ? { deadline: item.deadline } : {}),
+      }))
     case 'tool_result':
       return updateCall({ ...s, needsAnswer: true }, item.callId, (c) => ({
         ...c,
