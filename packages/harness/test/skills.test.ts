@@ -10,6 +10,7 @@ import {
   toolsFromPromise,
 } from '@workers-intelligence-commons/harness'
 import {
+  agentsInstructions,
   loadSkills,
   parseSkill,
   SkillFormatInvalid,
@@ -159,3 +160,35 @@ runSuite(
   })),
   { describe, test },
 )
+
+describe('AGENTS.md', () => {
+  const tree: Record<string, string> = {
+    'repo/AGENTS.md': 'Use Bun.\n',
+    'repo/app/AGENTS.md': 'Run the app tests.',
+    'repo/empty/AGENTS.md': '  \n',
+  }
+  const readTree = async (path: string) => {
+    const text = tree[path]
+    if (text === undefined) throw new Error(`no file ${path}`)
+    return text
+  }
+
+  test('gathers the files from the outermost folder to the innermost, the deeper one winning', async () => {
+    const text = await agentsInstructions(['repo', 'repo/empty', 'repo/app/'], readTree)
+    expect(text).toBe(
+      [
+        'Instructions from AGENTS.md files. Each one applies to its folder and everything below it; where two disagree, the one in the deeper folder wins.',
+        '## AGENTS.md in repo\n\nUse Bun.',
+        '## AGENTS.md in repo/app/\n\nRun the app tests.',
+      ].join('\n\n'),
+    )
+  })
+
+  test('gives no text without a file, and a failed read as its value', async () => {
+    expect(await agentsInstructions([], readTree)).toBe('')
+    expect(await agentsInstructions(['repo/empty'], readTree)).toBe('')
+    const failed = await agentsInstructions(['elsewhere'], readTree)
+    expect(failed).toBeInstanceOf(SkillReadFailed)
+    expect(failed).toMatchObject({ path: 'elsewhere/AGENTS.md' })
+  })
+})

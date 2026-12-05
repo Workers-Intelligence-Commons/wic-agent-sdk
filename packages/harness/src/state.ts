@@ -1,6 +1,6 @@
 // The state of a conversation, a pure function of its journal.
 
-import type { CallMode, Item, ItemOf, PermissionAnswer } from './journal.ts'
+import type { CallMode, Item, ItemOf, PermissionAnswer, Trust } from './journal.ts'
 
 export type CallState = {
   callId: string
@@ -31,8 +31,11 @@ export type State = {
   modelCalls: number
   /** The last model call failed, and nothing since asked for a new one. */
   failed: boolean
-  /** Identifier of the last message, context or agent message: what triggered the turn. */
-  triggerId?: string
+  /**
+   * Trust of what triggered the turn: a message from the person counts as `owner`; context, an
+   * agent message and an outcome that names its trust bring their own.
+   */
+  trust: Trust
 }
 
 export const emptyState: State = {
@@ -42,6 +45,7 @@ export const emptyState: State = {
   needsAnswer: false,
   modelCalls: 0,
   failed: false,
+  trust: 'owner',
 }
 
 /** Items a model response is written as; a run of them is one response. */
@@ -60,8 +64,10 @@ function apply(state: State, item: Item): State {
       return { ...s, opened: item }
     case 'message':
     case 'context':
-    case 'agent_message':
-      return { ...s, needsAnswer: true, modelCalls: 0, failed: false, triggerId: item.id }
+    case 'agent_message': {
+      const trust = item.kind === 'message' ? 'owner' : item.trust
+      return { ...s, needsAnswer: true, modelCalls: 0, failed: false, trust }
+    }
     case 'resumed':
       return { ...s, needsAnswer: true, modelCalls: 0, failed: false }
     case 'text':
@@ -102,11 +108,15 @@ function apply(state: State, item: Item): State {
         result: item.receipt ? 'receipt' : 'final',
       }))
     case 'tool_outcome':
-      return updateCall({ ...s, needsAnswer: true }, item.callId, (c) => ({
-        ...c,
-        running: false,
-        outcome: true,
-      }))
+      return updateCall(
+        { ...s, needsAnswer: true, trust: item.trust ?? s.trust },
+        item.callId,
+        (c) => ({
+          ...c,
+          running: false,
+          outcome: true,
+        }),
+      )
     case 'interrupted':
       return { ...s, needsAnswer: false, failed: false }
     case 'model_failed':

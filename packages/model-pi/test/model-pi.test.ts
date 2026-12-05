@@ -20,6 +20,7 @@ import {
   type ViewEntry,
 } from '@workers-intelligence-commons/harness'
 import { describe, expect, test } from 'bun:test'
+import { modelConformance, runSuite } from '@workers-intelligence-commons/testing'
 import { Effect, Stream } from 'effect'
 
 import {
@@ -173,6 +174,32 @@ describe('opaque data', () => {
     expect(other.messages.find((m) => m.role === 'assistant')?.content).toEqual([
       { type: 'text', text: 'Looking.' },
       { type: 'toolCall', id: 'k1', name: 'echo', arguments: { text: 'a' } },
+    ])
+  })
+  test('follows its texts and calls when the harness renames a call or drops an empty text', () => {
+    const parts = fromPiMessage(
+      fauxAssistantMessage([
+        fauxText(''),
+        { ...fauxText('Looking.'), textSignature: 'sig-t' },
+        { ...fauxToolCall('echo', { text: 'a' }, { id: 'call_0' }), thoughtSignature: 'sig-c' },
+      ]),
+      anthropicTarget,
+      request([]),
+      false,
+    )
+    // The harness renames a call identifier the conversation already holds.
+    const renamed = parts.map((p) => (p.type === 'tool_call' ? { ...p, callId: 'h1' } : p))
+    const view = [message('Hi'), ...asView(renamed), result('h1', 'a')]
+    const context = toPiContext(request(view), anthropicTarget, false)
+    expect(context.messages.find((m) => m.role === 'assistant')?.content).toEqual([
+      { type: 'text', text: 'Looking.', textSignature: 'sig-t' },
+      {
+        type: 'toolCall',
+        id: 'h1',
+        name: 'echo',
+        arguments: { text: 'a' },
+        thoughtSignature: 'sig-c',
+      },
     ])
   })
 })
@@ -333,3 +360,22 @@ describe('on the Anthropic API', () => {
     expect(JSON.stringify(request0?.body.messages)).toContain('tool_addition')
   })
 })
+
+runSuite(
+  modelConformance('piModel', (scenario) => {
+    // A slow stream, so that the endless text never ends before the request is cancelled.
+    const handle = fauxProvider(scenario === 'endless' ? { tokensPerSecond: 20 } : {})
+    handle.setResponses([
+      {
+        text: fauxAssistantMessage([fauxText('Hello.')]),
+        tool_call: fauxAssistantMessage([fauxToolCall('echo', { text: 'hi' }, { id: 'k1' })], {
+          stopReason: 'toolUse',
+        }),
+        failure: fauxAssistantMessage('', { stopReason: 'error', errorMessage: 'Bad request.' }),
+        endless: fauxAssistantMessage([fauxText('word '.repeat(100_000))]),
+      }[scenario],
+    ])
+    return piModel({ provider: handle.provider, model: handle.getModel(), fetch: noFetch })
+  }),
+  { describe, test },
+)

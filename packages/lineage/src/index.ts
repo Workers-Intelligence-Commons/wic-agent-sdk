@@ -5,11 +5,12 @@ export type {
   PromiseLineage,
   Question,
 } from './port.ts'
-export { Lineage, LineageCrashed, LineageFailed, lineageFromPromise } from './port.ts'
+export { LineageCrashed, LineageFailed, lineageFromPromise } from './port.ts'
 export type { LineageCall, LineageDecision, LineageFacts, LineageTool, Place } from './rules.ts'
 export {
   ANSWER,
   ASK,
+  BUDGET_SPENT,
   CREATE_CHILD,
   decideLineage,
   isLineageTool,

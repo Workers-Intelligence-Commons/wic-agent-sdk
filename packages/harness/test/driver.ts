@@ -92,6 +92,8 @@ export function conversation(
       let items: Item[]
       if (step.type === 'finish') {
         journal = state.items
+        // The state carried step by step through the turn is the one the journal alone gives.
+        expect(state).toEqual(replay(journal))
         checkRules()
         return { final: step.final, written }
       } else if (step.type === 'write') items = step.items

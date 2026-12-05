@@ -7,6 +7,7 @@ import { Effect, Queue, Stream } from 'effect'
 import {
   accept,
   type AssistantPart,
+  opensConversation,
   type FinalState,
   type Input,
   type Limits,
@@ -14,6 +15,7 @@ import {
   record,
 } from './decide.ts'
 import {
+  describeFailure,
   InvalidInput,
   type ModelFailure,
   type SendFailure,
@@ -22,7 +24,7 @@ import {
 } from './failures.ts'
 import { closestReasoning, compactionThreshold } from './fit.ts'
 import { deterministicUuid } from './ids.ts'
-import type { FreeText, Item, Part, ToolMode, Trust } from './journal.ts'
+import type { FreeText, Item, Part, ToolMode } from './journal.ts'
 import { Journal, Model, type ModelRequest, Permissions, type ToolRun, Tools } from './ports.ts'
 import { type CallState, extend, replay, type State } from './state.ts'
 import {
@@ -62,14 +64,6 @@ type Services = Model | Tools | Permissions | Journal
 
 const textParts = (t: string): Part[] => [{ type: 'text', text: t }]
 
-function triggerTrust(state: State): Trust {
-  const trigger = state.items.find((i) => i.id === state.triggerId)
-  return trigger?.kind === 'context' || trigger?.kind === 'agent_message' ? trigger.trust : 'owner'
-}
-
-const failureText = (failure: ModelFailure | ToolFailure) =>
-  failure._tag === 'AdapterCrashed' ? `the ${failure.port} adapter crashed` : failure.message
-
 /**
  * Handles one input of a conversation. Every event goes through `emit`, the final state last;
  * a failure ends the call without a final state, and the journal keeps what was written before it.
@@ -85,9 +79,25 @@ export const run = (
     const model = yield* Model
     const tools = yield* Tools
     const permissions = yield* Permissions
-    const limits = config.limits ?? {}
 
     let state = replay(yield* journal.read(conversationId))
+
+    /**
+     * The limits for the conversation as it stands. With no limit set, one result keeps at most
+     * half of what the view may hold, so that a single large result cannot leave a turn too big to
+     * send.
+     */
+    const limitsOf = (opened: State['opened']): Limits => {
+      const set = config.limits ?? {}
+      const prefix =
+        (opened?.instructions ?? '').length + JSON.stringify(opened?.tools ?? []).length
+      const compactAbove = compactionThreshold(model.contextSize, prefix, set.compactAbove)
+      return {
+        ...set,
+        compactAbove,
+        resultChars: set.resultChars ?? Math.max(1, Math.floor(compactAbove / 2)),
+      }
+    }
 
     const write = (items: readonly Item[]) =>
       Effect.gen(function* () {
@@ -105,9 +115,9 @@ export const run = (
         freeText: input.opening?.freeText ?? config.freeText ?? 'direct',
         toolMode: input.opening?.toolMode ?? config.toolMode ?? 'fixed',
         instructions: config.instructions ?? '',
-        tools: state.opened ? [] : yield* tools.list(conversationId),
+        tools: !state.opened && opensConversation(input) ? yield* tools.list(conversationId) : [],
       },
-      limits,
+      limitsOf(state.opened),
     )
     if ('failure' in accepted) {
       const failure = accepted.failure
@@ -119,17 +129,24 @@ export const run = (
     }
     yield* write(accepted.items)
 
-    /** Streams one response, passing deltas on; a failure is reported, then returned as text. */
-    function callModel(request: ModelRequest) {
+    /**
+     * Streams one response, passing its deltas on when `deltas`; a failure is reported, then
+     * returned as text.
+     */
+    function callModel(request: ModelRequest, deltas: boolean) {
       const parts: AssistantPart[] = []
       return model.stream(request).pipe(
         Stream.runForEach((event) =>
-          event.type === 'part' ? Effect.sync(() => void parts.push(event.part)) : emit(event),
+          event.type === 'part'
+            ? Effect.sync(() => void parts.push(event.part))
+            : deltas
+              ? emit(event)
+              : Effect.void,
         ),
         Effect.as<{ parts: AssistantPart[] } | { failure: string }>({ parts }),
         Effect.catch((failure: ModelFailure) =>
           emit({ type: 'port_failure', failure }).pipe(
-            Effect.as({ failure: failureText(failure) }),
+            Effect.as({ failure: describeFailure(failure) }),
           ),
         ),
       )
@@ -155,15 +172,8 @@ export const run = (
       const opened = state.opened
       const instructions = opened?.instructions ?? ''
       const toolMode = opened?.toolMode ?? 'fixed'
-      const prefixChars = instructions.length + JSON.stringify(opened?.tools ?? []).length
-      const compactAbove = compactionThreshold(model.contextSize, prefixChars, limits.compactAbove)
-      // With no limit set, one result may take at most half of what the view may hold, so that a
-      // single large result cannot leave a turn too big to send.
-      const step = next(state, at, {
-        ...limits,
-        compactAbove,
-        resultChars: limits.resultChars ?? Math.max(1, Math.floor(compactAbove / 2)),
-      })
+      const limits = limitsOf(opened)
+      const step = next(state, at, limits)
       const before = state.lastId
       switch (step.type) {
         case 'finish':
@@ -182,7 +192,7 @@ export const run = (
             mode: step.call.mode,
             annotations: target.spec?.annotations ?? {},
             meta: target.spec?.meta ?? {},
-            trust: triggerTrust(state),
+            trust: state.trust,
             at,
           })
           yield* write(
@@ -216,9 +226,13 @@ export const run = (
           }).pipe(Effect.catch((failure) => Effect.succeed(failure)))
           if ('_tag' in outcome) {
             yield* emit({ type: 'port_failure', failure: outcome, callId: call.callId })
-            const output = textParts(`The tool failed: ${failureText(outcome)}`)
+            const output = textParts(`The tool failed: ${describeFailure(outcome)}`)
             yield* write(
-              record(state, { type: 'tool_done', callId: call.callId, output, isError: true, at }),
+              record(
+                state,
+                { type: 'tool_done', callId: call.callId, output, isError: true, at },
+                limits,
+              ),
             )
           } else if (outcome.type === 'running') {
             yield* write(record(state, { type: 'tool_running', callId: call.callId, at }, limits))
@@ -248,13 +262,17 @@ export const run = (
             trust: 'owner',
             parts: textParts(SUMMARY_PROMPT),
           }
-          const answer = yield* callModel({
-            conversationId,
-            instructions,
-            tools: opened?.tools ?? [],
-            toolSearch: toolMode === 'open',
-            view: [...step.view, summaryRequest],
-          })
+          // The summary is the harness's own: its text never reaches the application as speech.
+          const answer = yield* callModel(
+            {
+              conversationId,
+              instructions,
+              tools: opened?.tools ?? [],
+              toolSearch: toolMode === 'open',
+              view: [...step.view, summaryRequest],
+            },
+            false,
+          )
           const summary =
             'failure' in answer
               ? ''
@@ -278,14 +296,17 @@ export const run = (
         }
         case 'call_model': {
           const reasoning = closestReasoning(step.reasoning, model.reasoningLevels)
-          const answer = yield* callModel({
-            conversationId,
-            instructions,
-            tools: step.tools,
-            toolSearch: toolMode === 'open',
-            view: step.view,
-            ...(reasoning ? { reasoning } : {}),
-          })
+          const answer = yield* callModel(
+            {
+              conversationId,
+              instructions,
+              tools: step.tools,
+              toolSearch: toolMode === 'open',
+              view: step.view,
+              ...(reasoning ? { reasoning } : {}),
+            },
+            true,
+          )
           if ('failure' in answer) {
             yield* write(record(state, { type: 'model_failed', error: answer.failure, at }))
             break
@@ -293,15 +314,20 @@ export const run = (
           const asksCallTool = answer.parts.some(
             (p) => p.type === 'tool_call' && p.tool === CALL_TOOL.name,
           )
+          // The response is paid for and must be written: when the tools cannot be listed, the
+          // tools its calls reach are checked when they run instead.
           const specs =
-            toolMode === 'open' && asksCallTool ? yield* tools.list(conversationId) : undefined
+            toolMode === 'open' && asksCallTool
+              ? yield* tools
+                  .list(conversationId)
+                  .pipe(
+                    Effect.catch((failure) =>
+                      emit({ type: 'port_failure', failure }).pipe(Effect.as(undefined)),
+                    ),
+                  )
+              : undefined
           yield* write(
-            record(state, {
-              type: 'model_response',
-              parts: answer.parts,
-              ...(specs ? { specs } : {}),
-              at,
-            }),
+            record(state, { type: 'model_response', parts: answer.parts, specs, at }, limits),
           )
           break
         }

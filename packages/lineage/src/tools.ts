@@ -13,10 +13,11 @@ import {
   type ToolsPort,
 } from '@workers-intelligence-commons/harness'
 
-import type { LineageFailure } from './port.ts'
+import { LineageFailed, type LineageFailure } from './port.ts'
 import {
   ANSWER,
   ASK,
+  BUDGET_SPENT,
   CREATE_CHILD,
   isLineageTool,
   type LineageCall,
@@ -130,6 +131,11 @@ const howToAnswer = (asker: string, callId: string) =>
 
 const STOPPED = (id: string) => `Conversation "${id}" was stopped before it answered.`
 
+const leftover = (name: string, id: string, created: boolean, reason: string) =>
+  created
+    ? `The child ${name} (${id}) exists but did not get its task: ${reason} Stop it with ${STOP_CONVERSATION}, or create a child with another name.`
+    : `The child ${name} could not be created: ${reason}`
+
 function runCall(
   options: LineageOptions,
   request: ToolRequest,
@@ -139,34 +145,71 @@ function runCall(
   const trust = options.trust ?? 'known'
   const caller = request.conversationId
   const { at, callId, mode } = request
+  // The key makes the target write a message once, even when this call runs again.
   const tell = (target: string, body: string) =>
-    port.deliver(target, { type: 'agent_message', agent: caller, trust, parts: text(body), at })
+    port.deliver(target, {
+      type: 'agent_message',
+      agent: caller,
+      trust,
+      parts: text(body),
+      at,
+      key: `lineage/${caller}/${callId}`,
+    })
   const spend = Effect.flatMap(placeOf(port, caller), (place) => port.spend(rootOf(place)))
-  const SPENT = 'The budget for messages between agents in this tree is spent.'
   const RUNNING: ToolRun = { type: 'running' }
-  // The harness may run a call again when it could not record its outcome: a question already
-  // opened under this call identifier means the call already acted.
+  // A call that ran once returns what it returned then: the harness runs a call again when it could
+  // not record its outcome.
+  const once = (work: Effect.Effect<ToolRun, LineageFailure>) =>
+    Effect.gen(function* () {
+      const earlier = yield* port.resultOf(caller, callId)
+      if (earlier) return earlier
+      const result = yield* work
+      yield* port.keepResult(caller, callId, result)
+      return result
+    })
+  // A question already opened under this call identifier means an earlier run started acting.
   const alreadyAsked = Effect.map(port.questionsOf(caller), (questions) =>
     questions.some((q) => q.asker === caller && q.callId === callId),
   )
 
   return Effect.gen(function* () {
     switch (call.tool) {
-      case CREATE_CHILD: {
-        if (yield* alreadyAsked) return RUNNING
-        const id = childIdOf(options, caller, call.name)
-        if ((yield* port.childrenOf(caller)).includes(id)) {
-          return refused(`You already have a child named ${call.name}.`)
-        }
-        if (!(yield* spend)) return refused(SPENT)
-        yield* port.create({ id, parent: caller, name: call.name, at })
-        yield* port.openQuestion({ asker: caller, callId, addressee: id, mode })
-        yield* tell(
-          id,
-          `Task from conversation "${caller}", which created you:\n\n${call.task}\n\nWhen you are done, report your result. ${howToAnswer(caller, callId)}`,
+      case CREATE_CHILD:
+        return yield* once(
+          Effect.gen(function* () {
+            const id = childIdOf(options, caller, call.name)
+            const asked = yield* alreadyAsked
+            const exists = (yield* port.childrenOf(caller)).includes(id)
+            if (!asked) {
+              if (exists) return refused(`You already have a child named ${call.name}.`)
+              if (!(yield* spend)) return refused(BUDGET_SPENT)
+              yield* port.openQuestion({ asker: caller, callId, addressee: id, mode })
+            }
+            // An earlier run that stopped midway left its question open: this run does the steps
+            // it did not finish. A step that fails closes the question, so that nothing waits.
+            const giveUp = (created: boolean) => (failure: LineageFailure) =>
+              Effect.andThen(
+                Effect.ignore(port.closeQuestion(caller, callId)),
+                Effect.fail(
+                  failure._tag === 'LineageFailed'
+                    ? new LineageFailed({
+                        message: leftover(call.name, id, created, failure.message),
+                      })
+                    : failure,
+                ),
+              )
+            if (!exists) {
+              yield* port
+                .create({ id, parent: caller, name: call.name, at })
+                .pipe(Effect.catch(giveUp(false)))
+            }
+            yield* tell(
+              id,
+              `Task from conversation "${caller}", which created you:\n\n${call.task}\n\nWhen you are done, report your result. ${howToAnswer(caller, callId)}`,
+            ).pipe(Effect.catch(giveUp(true)))
+            return RUNNING
+          }),
         )
-        return RUNNING
-      }
       case STOP_CONVERSATION: {
         const target = yield* resolve(options, caller, call.conversation)
         const reached = yield* subtree(port, target)
@@ -193,43 +236,56 @@ function runCall(
             : `Stopped ${target} and ${below} conversation${below === 1 ? '' : 's'} below it.`,
         )
       }
-      case SEND_MESSAGE: {
-        const target = yield* resolve(options, caller, call.conversation)
-        if (!(yield* spend)) return refused(SPENT)
-        yield* tell(target, call.text)
-        return done(`Delivered to ${target}.`)
-      }
-      case ASK: {
-        if (yield* alreadyAsked) return RUNNING
-        const target = yield* resolve(options, caller, call.conversation)
-        if (!(yield* spend)) return refused(SPENT)
-        yield* port.openQuestion({ asker: caller, callId, addressee: target, mode })
-        yield* tell(
-          target,
-          `Question from conversation "${caller}":\n\n${call.question}\n\n${howToAnswer(caller, callId)}`,
+      case SEND_MESSAGE:
+        return yield* once(
+          Effect.gen(function* () {
+            const target = yield* resolve(options, caller, call.conversation)
+            if (!(yield* spend)) return refused(BUDGET_SPENT)
+            yield* tell(target, call.text)
+            return done(`Delivered to ${target}.`)
+          }),
         )
-        return RUNNING
-      }
-      case ANSWER: {
-        const target = yield* resolve(options, caller, call.conversation)
-        const asked = (yield* port.questionsOf(caller)).find(
-          (q) => q.asker === target && q.callId === call.question && q.addressee === caller,
+      case ASK:
+        return yield* once(
+          Effect.gen(function* () {
+            const target = yield* resolve(options, caller, call.conversation)
+            if (!(yield* alreadyAsked)) {
+              if (!(yield* spend)) return refused(BUDGET_SPENT)
+              yield* port.openQuestion({ asker: caller, callId, addressee: target, mode })
+            }
+            yield* tell(
+              target,
+              `Question from conversation "${caller}":\n\n${call.question}\n\n${howToAnswer(caller, callId)}`,
+            )
+            return RUNNING
+          }),
         )
-        // Closing is atomic, so of two answers to one question only the first is delivered.
-        const closed = asked ? yield* port.closeQuestion(target, call.question) : null
-        if (!closed) {
-          return refused(
-            `Conversation "${target}" has no open question or task "${call.question}" for you.`,
-          )
-        }
-        yield* port.deliver(target, {
-          type: 'tool_outcome',
-          callId: call.question,
-          output: text(`From conversation "${caller}":\n\n${call.text}`),
-          at,
-        })
-        return done(`Delivered to ${target}.`)
-      }
+      case ANSWER:
+        return yield* once(
+          Effect.gen(function* () {
+            const target = yield* resolve(options, caller, call.conversation)
+            const asked = (yield* port.questionsOf(caller)).find(
+              (q) => q.asker === target && q.callId === call.question && q.addressee === caller,
+            )
+            // Closing is atomic, so of two answers to one question only the first is delivered.
+            const closed = asked ? yield* port.closeQuestion(target, call.question) : null
+            if (!closed) {
+              return refused(
+                `Conversation "${target}" has no open question or task "${call.question}" for you.`,
+              )
+            }
+            // The answer carries the trust given to agents, so that the turn it starts in the
+            // asker is checked as one another agent triggered.
+            yield* port.deliver(target, {
+              type: 'tool_outcome',
+              callId: call.question,
+              output: text(`From conversation "${caller}":\n\n${call.text}`),
+              trust,
+              at,
+            })
+            return done(`Delivered to ${target}.`)
+          }),
+        )
     }
   })
 }

@@ -33,13 +33,14 @@ export type Target = Pick<Model<Api>, 'api' | 'provider' | 'id'> & {
 }
 
 /**
- * Opaque data of a response: a thinking block, or what pi-ai attaches to texts (in their order) and
- * to calls (by identifier), and the calls the model made directly to a tool it had loaded natively.
- * It is valid only for the model that produced it.
+ * Opaque data of a response: a thinking block, or what pi-ai attaches to its non-empty texts and to
+ * its calls, and the calls the model made directly to a tool it had loaded natively. Texts and
+ * calls are counted by their position in the response, not by identifier, because the harness may
+ * give a call a new identifier. It is valid only for the model that produced it.
  */
 export type PiOpaque =
   | { thinking: ThinkingContent }
-  | { texts: (string | null)[]; toolCalls: Record<string, ToolCallExtra>; direct?: string[] }
+  | { texts: (string | null)[]; toolCalls: (ToolCallExtra | null)[]; direct?: number[] }
 
 type ToolCallExtra = Omit<ToolCall, 'type' | 'id' | 'name' | 'arguments' | 'argumentsError'>
 
@@ -181,13 +182,15 @@ function assistantMessage(
   }
   const direct = new Set(signatures?.direct ?? [])
   let text = 0
+  let calls = 0
   for (const block of blocks) {
     if (block.type === 'text') {
       const signature = signatures?.texts[text++]
       if (signature) block.textSignature = signature
     } else if (block.type === 'toolCall') {
-      Object.assign(block, signatures?.toolCalls[block.id])
-      const call = direct.has(block.id) ? fromCallTool(block.arguments) : undefined
+      const position = calls++
+      Object.assign(block, signatures?.toolCalls[position])
+      const call = direct.has(position) ? fromCallTool(block.arguments) : undefined
       if (call) {
         block.name = call.name
         block.arguments = call.args
@@ -303,12 +306,13 @@ export function fromPiMessage(
   const offered = new Set(request.tools.map((t) => t.name))
   const parts: AssistantPart[] = []
   const texts: (string | null)[] = []
-  const toolCalls: Record<string, ToolCallExtra> = {}
-  const direct: string[] = []
+  const toolCalls: (ToolCallExtra | null)[] = []
+  const direct: number[] = []
   for (const block of message.content) {
     if (block.type === 'text') {
       parts.push({ type: 'text', text: block.text })
-      texts.push(block.textSignature ?? null)
+      // The journal sends an empty text back as nothing, so it takes no place among the texts.
+      if (block.text !== '') texts.push(block.textSignature ?? null)
     } else if (block.type === 'thinking') {
       parts.push({
         type: 'reasoning',
@@ -317,9 +321,9 @@ export function fromPiMessage(
       })
     } else {
       const { type: _type, id, name, arguments: args, argumentsError, ...extra } = block
-      if (Object.keys(extra).length > 0) toolCalls[id] = extra
+      toolCalls.push(Object.keys(extra).length > 0 ? extra : null)
       if (translate && !offered.has(name)) {
-        direct.push(id)
+        direct.push(toolCalls.length - 1)
         // Arguments that are not a JSON object stay as text, and the tool validation then
         // returns an error result to the model.
         const input = argumentsError ?? toCallTool(name, args)
@@ -334,12 +338,16 @@ export function fromPiMessage(
       }
     }
   }
-  if (texts.some((t) => t !== null) || Object.keys(toolCalls).length > 0 || direct.length > 0) {
+  if (texts.some((t) => t !== null) || toolCalls.some((c) => c !== null) || direct.length > 0) {
     parts.push({
       type: 'reasoning',
       opaque: {
         provider,
-        data: { texts, toolCalls, ...(direct.length > 0 ? { direct } : {}) } satisfies PiOpaque,
+        data: {
+          texts,
+          toolCalls: toolCalls.some((c) => c !== null) ? toolCalls : [],
+          ...(direct.length > 0 ? { direct } : {}),
+        } satisfies PiOpaque,
       },
     })
   }

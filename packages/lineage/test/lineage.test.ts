@@ -86,6 +86,14 @@ describe('the lineage rules', () => {
 
 const sendToA = (id: string) => call(id, SEND_MESSAGE, { conversation: 'a', text: `hello ${id}` })
 
+const runAt = (
+  tool: string,
+  conversationId: string,
+  callId: string,
+  input: unknown,
+  at: string,
+) => ({ conversationId, callId, tool, input, mode: 'awaited' as const, at })
+
 describe('conversations in a tree', () => {
   test('an awaited delegation gets the child’s result as the outcome of its call', async () => {
     const w = world({
@@ -228,6 +236,83 @@ describe('conversations in a tree', () => {
     expect(tree.queue).toHaveLength(1)
   })
 
+  test('a message or an answer run again under the same identifier is delivered once', async () => {
+    const tree = memoryTree(10)
+    tree.link('a', 'root')
+    const tools = lineageTools({ port: tree.port })
+    const message = { conversation: 'a', text: 'Hello.' }
+    const first = await Effect.runPromise(
+      tools.run(runAt(SEND_MESSAGE, 'root', 'm1', message, '2026-01-01T00:00:01.000Z')),
+    )
+    const again = await Effect.runPromise(
+      tools.run(runAt(SEND_MESSAGE, 'root', 'm1', message, '2026-01-01T00:00:09.000Z')),
+    )
+    expect(again).toEqual(first)
+    expect(tree.queue).toHaveLength(1)
+    expect(await Effect.runPromise(tree.port.budgetLeft('root'))).toBe(9)
+
+    await Effect.runPromise(
+      tree.port.openQuestion({ asker: 'root', callId: 'q1', addressee: 'a', mode: 'awaited' }),
+    )
+    const answer = { conversation: 'root', question: 'q1', text: 'Yes.' }
+    const answered = await Effect.runPromise(
+      tools.run(runAt(ANSWER, 'a', 'r1', answer, '2026-01-01T00:00:10.000Z')),
+    )
+    const answeredAgain = await Effect.runPromise(
+      tools.run(runAt(ANSWER, 'a', 'r1', answer, '2026-01-01T00:00:11.000Z')),
+    )
+    expect(answered).toEqual({
+      type: 'done',
+      output: [{ type: 'text', text: 'Delivered to root.' }],
+    })
+    expect(answeredAgain).toEqual(answered)
+    expect(tree.queue).toHaveLength(2)
+    // The answer carries the trust given to agents into the turn it starts.
+    expect(tree.queue[1]?.input).toMatchObject({ type: 'tool_outcome', trust: 'known' })
+  })
+
+  test('two equal messages of one turn both reach their target', async () => {
+    const w = world({
+      root: (_r, n) =>
+        n === 0
+          ? [
+              ...call('m1', SEND_MESSAGE, { conversation: 'a', text: 'Ping.' }),
+              ...call('m2', SEND_MESSAGE, { conversation: 'a', text: 'Ping.' }),
+            ]
+          : say('Sent.'),
+    })
+    w.tree.link('a', 'root')
+    await w.run('root', 'Ping a twice.')
+    expect(w.items('a').filter((i) => i.kind === 'agent_message')).toHaveLength(2)
+  })
+
+  test('a child that did not get its task is named in the failure, and nothing waits for it', async () => {
+    const tree = memoryTree(10)
+    const tools = lineageTools({
+      port: {
+        ...tree.port,
+        deliver: () => Effect.fail(new LineageFailed({ message: 'queue full.' })),
+      },
+    })
+    const failure = await Effect.runPromise(
+      Effect.flip(
+        tools.run(
+          runAt(
+            CREATE_CHILD,
+            'root',
+            'c1',
+            { name: 'h', task: 'Work.' },
+            '2026-01-01T00:00:00.000Z',
+          ),
+        ),
+      ),
+    )
+    expect(failure).toMatchObject({ _tag: 'ToolFailed' })
+    expect((failure as { message: string }).message).toContain('The child h (root/h) exists')
+    expect(tree.created).toEqual(['root/h'])
+    expect(tree.questions()).toEqual([])
+  })
+
   test('a question goes only to a conversation of the same tree', async () => {
     const w = world({
       root: (_r, n) =>
@@ -251,6 +336,8 @@ describe('lineageFromPromise', () => {
     openQuestion: () => undefined,
     closeQuestion: () => null,
     questionsOf: () => [],
+    resultOf: () => null,
+    keepResult: () => undefined,
   }
 
   test('keeps a LineageFailed and turns any other throw into LineageCrashed', async () => {

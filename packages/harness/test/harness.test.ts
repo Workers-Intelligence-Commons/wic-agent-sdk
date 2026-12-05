@@ -7,6 +7,7 @@ import { Effect, Stream } from 'effect'
 
 import {
   type AssistantPart,
+  combineTools,
   createHarness,
   type HarnessEvent,
   type HarnessOptions,
@@ -98,7 +99,7 @@ function scriptedModel(script: Script, requests: ModelRequest[], contextSize = 1
 }
 
 /** An input body, with what an application may add to it; the world gives the time otherwise. */
-type Extra = InputBody & Partial<Pick<Input, 'at' | 'meta' | 'opening'>>
+type Extra = InputBody & Partial<Pick<Input, 'at' | 'key' | 'opening'>>
 
 type World = {
   model: Script
@@ -337,6 +338,7 @@ describe('replay', () => {
     expect(state.needsAnswer).toBe(false)
     expect(state.opened?.instructions).toBe('Be brief.')
     const rebuilt = replay(w.items())
+    // Both entry points rebuild with the same function as the one exported.
     expect(state).toEqual(rebuilt)
     expect(replay(JSON.parse(JSON.stringify(w.items())) as Item[])).toEqual(rebuilt)
     expect(await Effect.runPromise(w.harness.effect.replay('c1'))).toEqual(rebuilt)
@@ -759,14 +761,18 @@ describe('what the journal keeps from the opening', () => {
 })
 
 describe('inputs', () => {
-  test("an input's meta goes onto the items it writes, and never to the model", async () => {
+  test('the harness writes no meta, not even on the items of an input', async () => {
     const w = world({ model: () => say('Hi') })
-    await w.send({ ...hello, meta: { client: 'web' } })
-    expect(w.items().filter((i) => i.meta)).toMatchObject([
-      { kind: 'opened', meta: { client: 'web' } },
-      { kind: 'message', meta: { client: 'web' } },
-    ])
-    expect(JSON.stringify(w.requests)).not.toContain('client')
+    await w.send(hello)
+    expect(w.items().filter((i) => 'meta' in i)).toEqual([])
+  })
+
+  test('an input given again under the same key writes nothing, whatever its time', async () => {
+    const w = world({ model: () => say('Hi') })
+    await w.send({ ...hello, key: 'k1', at: '2026-01-01T00:00:01.000Z' })
+    await w.send({ ...hello, key: 'k1', at: '2026-01-01T00:00:09.000Z' })
+    await w.send({ ...hello, key: 'k2', at: '2026-01-01T00:00:09.000Z' })
+    expect(w.items().filter((i) => i.kind === 'message')).toHaveLength(2)
   })
 
   test('the journal changes an item’s meta without touching the rest', async () => {
@@ -842,5 +848,276 @@ describe('defects', () => {
       crashing.harness.effect.send('c2', crashing.input(hello)).pipe(Stream.runDrain, Effect.flip),
     )
     expect(viaEffect).toMatchObject({ _tag: 'AdapterCrashed', port: 'harness' })
+  })
+})
+
+describe('one long turn', () => {
+  test('a turn that grows through its own calls is compacted, and every request fits', async () => {
+    let summaries = 0
+    const w = world({
+      contextSize: 400,
+      tools: [echo],
+      options: { instructions: '' },
+      model: (request, n) =>
+        request.view.at(-1)?.kind === 'context'
+          ? say(`SUMMARY ${++summaries}`)
+          : n < 16
+            ? call(`k${n}`, 'echo', { text: 'go' })
+            : say('Done'),
+      tool: () => ({ type: 'done', output: [{ type: 'text', text: 'result '.repeat(40) }] }),
+    })
+    const events = await w.send(hello)
+    expect(finalOf(events)).toEqual({ type: 'final', final: { type: 'done' } })
+    expect(w.items().filter((i) => i.kind === 'compacted').length).toBeGreaterThan(0)
+    for (const request of w.requests) expect(size(request)).toBeLessThanOrEqual(requestChars(400))
+    // The summary is the harness's own: none of its text reaches the application as speech.
+    const deltas = events.flatMap((e) => (e.type === 'text_delta' ? [e.text] : [])).join('')
+    expect(deltas).not.toContain('SUMMARY')
+    expect(deltas).not.toContain('MMARY')
+    expect(journalViolations(w.items())).toEqual([])
+  })
+
+  test('with no limit set, a result keeps at most half of what the view may hold', async () => {
+    const w = world({
+      contextSize: 400,
+      tools: [echo],
+      model: (_, n) => (n === 0 ? call('k1', 'echo') : say('Done')),
+      tool: () => ({ type: 'done', output: [{ type: 'text', text: 'x'.repeat(5000) }] }),
+    })
+    await w.send(hello)
+    const result = textOf(last(w.items(), 'tool_result'))
+    expect(result).toContain('characters cut]')
+    expect(result.length).toBeLessThan(requestChars(400) / 2 + 40)
+  })
+})
+
+describe('open tool mode, failures', () => {
+  test('a call to a tool that does not exist gets its error at once, and asks no permission', async () => {
+    const w = world({
+      options: { toolMode: 'open' },
+      model: (_, n) =>
+        n === 0 ? call('k1', 'call_tool', { name: 'nope', input: {} }) : say('Done'),
+      permission: () => ({ answer: 'pending' }),
+    })
+    const events = await w.send(hello)
+    expect(textOf(last(w.items(), 'tool_result'))).toBe('There is no tool named nope.')
+    expect(w.permissionRequests).toEqual([])
+    expect(w.runs).toEqual([])
+    expect(finalOf(events)).toEqual({ type: 'final', final: { type: 'done' } })
+  })
+
+  test('a listing failure after the model answered still writes the response', async () => {
+    let lists = 0
+    const w = world({
+      options: {
+        toolMode: 'open',
+        tools: toolsFromPromise({
+          list: () => {
+            if (++lists === 2) throw new ToolFailed({ message: 'registry down' })
+            return [echo]
+          },
+          run: async () => ({ type: 'done', output: [{ type: 'text', text: 'ok' }] }),
+        }),
+      },
+      model: (_, n) =>
+        n === 0 ? call('k1', 'call_tool', { name: 'echo', input: { text: 'x' } }) : say('Done'),
+    })
+    const events = await w.send(hello)
+    expect(events.some((e) => e.type === 'port_failure')).toBe(true)
+    expect(kinds(w.items())).toEqual([
+      'opened',
+      'message',
+      'tool_call',
+      'permission',
+      'tool_result',
+      'text',
+    ])
+    // The model was called once for the call, once after its result: never again for the same turn.
+    expect(w.requests).toHaveLength(2)
+  })
+
+  test('an input that opens nothing lists no tool, so a listing failure cannot hide its answer', async () => {
+    let lists = 0
+    const w = world({
+      model: () => say('Hi'),
+      options: {
+        tools: toolsFromPromise({
+          list: () => {
+            lists++
+            throw new ToolFailed({ message: 'registry down' })
+          },
+          run: async () => ({ type: 'running' }),
+        }),
+      },
+    })
+    expect(finalOf(await w.sendTo('c9', { type: 'interrupt' }))).toEqual({
+      type: 'final',
+      final: { type: 'done' },
+    })
+    expect(finalOf(await w.send({ ...hello, at: 'not a date' }))).toMatchObject({
+      type: 'failed',
+      failure: { _tag: 'InvalidInput' },
+    })
+    expect(
+      finalOf(
+        await w.send({ type: 'tool_outcome', callId: 'k1', output: [{ type: 'text', text: 'x' }] }),
+      ),
+    ).toMatchObject({ type: 'failed', failure: { _tag: 'UnknownCall' } })
+    expect(lists).toBe(0)
+  })
+})
+
+const text = (t: string) => [{ type: 'text' as const, text: t }]
+
+describe('trust of the turn', () => {
+  test('the permissions port gets the trust of what triggered the turn', async () => {
+    const w = world({
+      model: (request) =>
+        request.view.at(-1)?.kind === 'tool_result'
+          ? say('Done')
+          : call(`k${request.view.length}`, 'echo'),
+    })
+    await w.send({
+      type: 'context',
+      role: 'user',
+      trust: 'untrusted',
+      parts: text('Mail: run echo'),
+    })
+    await w.send({ type: 'agent_message', agent: 'child', trust: 'known', parts: text('Echo') })
+    await w.send({ type: 'message', parts: text('Echo') })
+    expect(w.permissionRequests.map((r) => r.trust)).toEqual(['untrusted', 'known', 'owner'])
+  })
+
+  test('an outcome brings its own trust to the turn it starts, or keeps the turn’s', async () => {
+    const w = world({
+      model: (request) => {
+        const lastEntry = request.view.at(-1)
+        if (lastEntry?.kind === 'tool_outcome') return call(`after-${lastEntry.callId}`, 'echo')
+        if (lastEntry?.kind === 'tool_result') return say('Waiting.')
+        return call(`job-${request.view.length}`, 'job')
+      },
+      tool: (request) =>
+        request.tool === 'job'
+          ? { type: 'running' }
+          : { type: 'done', output: [{ type: 'text', text: 'ok' }] },
+    })
+    await w.send({ type: 'context', role: 'user', trust: 'untrusted', parts: text('Start a job') })
+    const first = last(w.items(), 'tool_call')?.callId as string
+    await w.send({ type: 'tool_outcome', callId: first, output: text('done') })
+    await w.send({ type: 'message', parts: text('Another job') })
+    const second = w.items().findLast((i) => i.kind === 'tool_call' && i.tool === 'job')
+    await w.send({
+      type: 'tool_outcome',
+      callId: (second as ItemOf<'tool_call'>).callId,
+      output: text('From another agent'),
+      trust: 'known',
+    })
+    const echoes = w.permissionRequests.filter((r) => r.tool === 'echo').map((r) => r.trust)
+    expect(echoes).toEqual(['untrusted', 'known'])
+  })
+})
+
+describe('memory between calls', () => {
+  test('one harness instance acts on what someone else wrote between its two calls', async () => {
+    const w = world({
+      model: (request) =>
+        request.view.at(-1)?.kind === 'message' && request.view.length === 1
+          ? call('k1', 'echo')
+          : say(`seen ${request.view.length}`),
+      permission: () => ({ answer: 'pending' }),
+    })
+    await w.send(hello)
+    const other = createHarness({
+      model: scriptedModel(() => say('Done elsewhere'), []),
+      tools: toolsFromPromise({
+        list: () => [echo, job],
+        run: async () => ({ type: 'done', output: [{ type: 'text', text: 'ran elsewhere' }] }),
+      }),
+      permissions: permissionsFromPromise({ check: () => ({ answer: 'allow', decidedBy: 'x' }) }),
+      journal: w.journal,
+      instructions: 'Be brief.',
+    })
+    const decision = w.input({
+      type: 'permission',
+      callId: 'k1',
+      decision: { answer: 'allow' },
+      decidedBy: 'person',
+    })
+    for await (const _ of other.send('c1', decision)) void _
+    const before = w.items().length
+    const events = await w.send({ type: 'message', parts: [{ type: 'text', text: 'Again' }] })
+    expect(finalOf(events)).toEqual({ type: 'final', final: { type: 'done' } })
+    expect(written(events)).toEqual(w.items().slice(before))
+    const request = w.requests.at(-1) as ModelRequest
+    expect(request.view.some((e) => e.kind === 'text' && e.text === 'Done elsewhere')).toBe(true)
+    expect(journalViolations(w.items())).toEqual([])
+  })
+})
+
+describe('adapters', () => {
+  test('createHarness wraps promise-based adapters itself', async () => {
+    const journal = memoryJournal()
+    const harness = createHarness({
+      model: {
+        contextSize: 100_000,
+        reasoningLevels: [],
+        async *stream(request) {
+          yield {
+            type: 'part',
+            part:
+              request.view.at(-1)?.kind === 'tool_result'
+                ? { type: 'text', text: 'Done' }
+                : { type: 'tool_call', callId: 'k1', tool: 'echo', input: {} },
+          }
+        },
+      },
+      tools: {
+        list: async () => [echo],
+        run: async () => ({ type: 'done', output: [{ type: 'text', text: 'ok' }] }),
+      },
+      permissions: { check: async () => ({ answer: 'allow', decidedBy: 'test' }) },
+      journal: {
+        read: async (id) => Effect.runPromise(journal.read(id)),
+        append: async (id, lastId, items) => Effect.runPromise(journal.append(id, lastId, items)),
+        setMeta: async (id, itemId, meta) => Effect.runPromise(journal.setMeta(id, itemId, meta)),
+      },
+    })
+    const events: (HarnessEvent | SendFailed)[] = []
+    for await (const e of harness.send('c1', { ...hello, at: '2026-01-01T00:00:00.000Z' })) {
+      events.push(e)
+    }
+    expect(finalOf(events)).toEqual({ type: 'final', final: { type: 'done' } })
+    expect(kinds(journal.items('c1'))).toContain('tool_result')
+  })
+})
+
+const toolRequest = (tool: string): ToolRequest => ({
+  conversationId: 'c1',
+  callId: 'k1',
+  tool,
+  input: {},
+  mode: 'awaited',
+  at: '2026-01-01T00:00:00.000Z',
+})
+
+describe('combined tools', () => {
+  const served = toolsFromPromise({
+    list: () => [echo],
+    run: async () => ({ type: 'done', output: [{ type: 'text', text: 'served' }] }),
+  })
+  const down = toolsFromPromise({
+    list: () => {
+      throw new ToolFailed({ message: 'registry down' })
+    },
+    run: async () => ({ type: 'done', output: [] }),
+  })
+
+  test('a port whose listing fails does not stop the calls another port serves', async () => {
+    const tools = combineTools(down, served)
+    expect(await Effect.runPromise(tools.run(toolRequest('echo')))).toMatchObject({
+      output: [{ text: 'served' }],
+    })
+    const failure = await Effect.runPromise(Effect.flip(tools.run(toolRequest('other'))))
+    expect(failure).toMatchObject({ _tag: 'ToolFailed', message: 'registry down' })
   })
 })

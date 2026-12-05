@@ -6,7 +6,6 @@ import type {
   FreeText,
   Item,
   ItemBody,
-  Meta,
   Part,
   PermissionAnswer,
   PresentedTool,
@@ -32,7 +31,11 @@ export type InputBody =
   | { type: 'message'; parts: Part[]; reasoning?: ReasoningLevel }
   | { type: 'context'; role: 'system' | 'user'; trust: Trust; parts: Part[] }
   | { type: 'agent_message'; agent: string; trust: Trust; parts: Part[] }
-  | { type: 'tool_outcome'; callId: string; output: Part[]; isError?: boolean }
+  /**
+   * `trust` is that of whoever produced the outcome, such as another agent's answer; it becomes the
+   * trust of the turn the outcome starts. Without it, the turn keeps the trust it had.
+   */
+  | { type: 'tool_outcome'; callId: string; output: Part[]; isError?: boolean; trust?: Trust }
   | {
       type: 'permission'
       callId: string
@@ -46,14 +49,21 @@ export type InputBody =
   | { type: 'timeout' }
 
 /**
- * Every input carries the current time, as an ISO 8601 date. `meta` is the application's, copied
- * onto the items the input writes. `opening` is read only by the input that opens the conversation.
+ * Every input carries the current time, as an ISO 8601 date. A message, context or agent message
+ * with a `key` is written once whatever its time: given again under the same key, it writes
+ * nothing, which lets a sender that retries deliver it once. `opening` is read only by the input
+ * that opens the conversation.
  */
 export type Input = InputBody & {
   at: string
-  meta?: Meta
+  key?: string
   opening?: { freeText?: FreeText; toolMode?: ToolMode }
 }
+
+/** Whether the input writes the item that opens a conversation not yet open. */
+export const opensConversation = (input: Input): boolean =>
+  (input.type === 'message' || input.type === 'context' || input.type === 'agent_message') &&
+  !Number.isNaN(Date.parse(input.at))
 
 /** Choices made when a conversation is created; the first input writes them into the journal. */
 export type Conversation = {
@@ -94,7 +104,7 @@ export type Report = (
    * In the open mode, `specs` is the tool list read for this response: the modes and input schema
    * of the tools `call_tool` reaches come from it.
    */
-  | { type: 'model_response'; parts: AssistantPart[]; specs?: readonly ToolSpec[] }
+  | { type: 'model_response'; parts: AssistantPart[]; specs?: readonly ToolSpec[] | undefined }
   | { type: 'model_failed'; error: string }
   | { type: 'tool_done'; callId: string; output: Part[]; isError?: boolean }
   /** The tool will deliver its outcome later, as an input. */
@@ -127,8 +137,8 @@ export type Next =
     }
   | { type: 'finish'; final: FinalState }
 
-/** Builds items chained after the last item of a state. Identifiers never depend on `meta`. */
-function writer(state: State, conversationId: string, at: string, meta?: Meta) {
+/** Builds items chained after the last item of a state. */
+function writer(state: State, conversationId: string, at: string) {
   const items: Item[] = []
   let previous = state.lastId
   return {
@@ -138,7 +148,6 @@ function writer(state: State, conversationId: string, at: string, meta?: Meta) {
         id: id ?? deterministicUuid(['wic/item/1', conversationId, previous, body]),
         at,
         ...body,
-        ...(meta ? { meta } : {}),
       } as Item
       items.push(item)
       previous = item.id
@@ -162,7 +171,9 @@ function truncate(output: Part[], limit: number | undefined): Part[] {
       left -= part.text.length
       continue
     }
-    const kept = part.text.slice(0, left)
+    // A cut between the two halves of a surrogate pair would leave a lone half in the journal.
+    const end = /[\uD800-\uDBFF]/u.test(part.text[left - 1] ?? '') ? left - 1 : left
+    const kept = part.text.slice(0, end)
     out.push({ type: 'text', text: `${kept}\n[${part.text.length - kept.length} characters cut]` })
     left = 0
   }
@@ -170,11 +181,23 @@ function truncate(output: Part[], limit: number | undefined): Part[] {
 }
 
 /** Gives a call its result, or a background call its outcome, unless it has it already. */
-function close(w: ReturnType<typeof writer>, call: CallState, output: Part[], isError: boolean) {
+function close(
+  w: ReturnType<typeof writer>,
+  call: CallState,
+  output: Part[],
+  isError: boolean,
+  trust?: Trust,
+) {
   const error = isError ? { isError: true } : {}
   if (call.result === 'none') w.add({ kind: 'tool_result', callId: call.callId, output, ...error })
   else if (call.result === 'receipt' && !call.outcome) {
-    w.add({ kind: 'tool_outcome', callId: call.callId, output, ...error })
+    w.add({
+      kind: 'tool_outcome',
+      callId: call.callId,
+      output,
+      ...error,
+      ...(trust ? { trust } : {}),
+    })
   }
 }
 
@@ -199,9 +222,10 @@ function outcomeItems(
   output: Part[],
   isError: boolean | undefined,
   limits: Limits,
+  trust?: Trust,
 ) {
   if (call.permission !== 'allow') return
-  close(w, call, truncate(output, limits.resultChars), isError === true)
+  close(w, call, truncate(output, limits.resultChars), isError === true, trust)
 }
 
 function budgetSpent(state: State, limits: Limits): boolean {
@@ -219,7 +243,7 @@ export function accept(
     return { failure: { _tag: 'InvalidInput', message: `"${input.at}" is not an ISO 8601 date.` } }
   }
   const conversationId = state.opened?.conversationId ?? conversation.conversationId
-  const w = writer(state, conversationId, input.at, input.meta)
+  const w = writer(state, conversationId, input.at)
   const open = () => {
     if (state.opened) return
     const { freeText, toolMode } = conversation
@@ -234,7 +258,10 @@ export function accept(
     })
   }
   const fromInput = (body: ItemBody) => {
-    const id = deterministicUuid(['wic/input/1', conversationId, input.at, body])
+    const id =
+      input.key !== undefined
+        ? deterministicUuid(['wic/input-key/1', conversationId, input.key])
+        : deterministicUuid(['wic/input/1', conversationId, input.at, body])
     if (state.items.some((i) => i.id === id)) return
     open()
     w.add(body, id)
@@ -261,7 +288,7 @@ export function accept(
     case 'tool_outcome': {
       const call = findCall(state, input.callId)
       if (!call) return { failure: { _tag: 'UnknownCall', callId: input.callId } }
-      outcomeItems(w, call, input.output, input.isError, limits)
+      outcomeItems(w, call, input.output, input.isError, limits, input.trust)
       break
     }
     case 'permission': {
@@ -305,28 +332,28 @@ function callInputErrors(
   presented: PresentedTool,
   part: { tool: string; input: unknown },
   toolMode: ToolMode,
-  specs: readonly ToolSpec[],
+  specs: readonly ToolSpec[] | undefined,
 ): string | undefined {
   const outer = inputErrors(presented.inputSchema, part.input)
-  if (outer || toolMode !== 'open' || part.tool !== CALL_TOOL.name) return outer
+  if (outer || toolMode !== 'open' || part.tool !== CALL_TOOL.name || !specs) return outer
   const reached = reachedTool(part, toolMode)
   const spec = specs.find((t) => t.name === reached.tool)
-  return spec
-    ? inputErrors(spec.inputSchema, withoutBackground(reached.input, spec.modes))
-    : undefined
+  if (!spec) return `There is no tool named ${reached.tool}.`
+  return inputErrors(spec.inputSchema, withoutBackground(reached.input, spec.modes))
 }
 
 /**
  * The items of one model response. A call identifier that is empty or already in the conversation
  * gets a new one derived from the conversation, because the harness tells calls apart by it and
- * some providers reuse identifiers such as `call_0`. A call whose input does not fit its tool gets
- * its error result right after the response.
+ * some providers reuse identifiers such as `call_0`. A call whose input does not fit its tool, or
+ * that reaches through `call_tool` a tool missing from `specs`, gets its error result right after
+ * the response. Without `specs`, those reached tools are checked only when they run.
  */
 function responseItems(
   w: ReturnType<typeof writer>,
   state: State,
   reported: readonly AssistantPart[],
-  specs: readonly ToolSpec[],
+  specs: readonly ToolSpec[] | undefined,
 ) {
   const opened = state.opened
   const toolMode = opened?.toolMode ?? 'fixed'
@@ -353,7 +380,7 @@ function responseItems(
       const reached = reachedTool(part, toolMode)
       const viaCallTool = toolMode === 'open' && part.tool === CALL_TOOL.name
       const modes = viaCallTool
-        ? specs.find((t) => t.name === reached.tool)?.modes
+        ? specs?.find((t) => t.name === reached.tool)?.modes
         : presented?.modes
       w.add({
         kind: 'tool_call',
@@ -383,7 +410,7 @@ export function record(state: State, report: Report, limits: Limits = {}): Item[
       break
     }
     case 'model_response':
-      responseItems(w, state, report.parts, report.specs ?? [])
+      responseItems(w, state, report.parts, report.specs)
       break
     case 'model_failed':
       w.add({ kind: 'model_failed', error: report.error })

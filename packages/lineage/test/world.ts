@@ -12,6 +12,7 @@ import {
   memoryJournal,
   type ModelPort,
   type ModelRequest,
+  type ToolRun,
   type ToolSpec,
 } from '@workers-intelligence-commons/harness'
 import { rulesPermissions } from '@workers-intelligence-commons/harness/permissions'
@@ -40,6 +41,7 @@ export function memoryTree(budget: number) {
   const created: string[] = []
   const queue: { conversationId: string; input: Input }[] = []
   let questions: Question[] = []
+  const results = new Map<string, ToolRun>()
   const port: LineagePort = {
     create: ({ id, parent }) =>
       Effect.sync(() => {
@@ -69,6 +71,9 @@ export function memoryTree(budget: number) {
       }),
     questionsOf: (id) =>
       Effect.sync(() => questions.filter((q) => q.asker === id || q.addressee === id)),
+    resultOf: (id, callId) => Effect.sync(() => results.get(`${id} ${callId}`) ?? null),
+    keepResult: (id, callId, result) =>
+      Effect.sync(() => void results.set(`${id} ${callId}`, result)),
   }
   return {
     port,

@@ -228,7 +228,7 @@ describe('prompt cache', () => {
 })
 
 describe('say', () => {
-  test('in the private mode, only what passes through say reaches the person', async () => {
+  test('in the private mode, say is answered by the harness and goes through the permissions port', async () => {
     const c = conversation([
       [text('private thought'), call('s1', 'say', { text: 'Hello' })],
       [text('')],

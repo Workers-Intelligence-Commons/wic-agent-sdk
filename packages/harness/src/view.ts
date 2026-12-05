@@ -126,13 +126,32 @@ function keepCallsWithResults(entries: readonly ModelItem[], end: number): numbe
   return kept
 }
 
+/** Whether `entries[i]` opens a turn or starts a model response, where a range may end before it. */
+function startsStep(entries: readonly ModelItem[], i: number): boolean {
+  const entry = entries[i]
+  if (!entry) return false
+  return opensTurn(entry) || (isModelOutput(entry) && !isModelOutput(entries[i - 1]))
+}
+
+/** The closest end at or before `end` that splits no response and no call from its result. */
+function cutBefore(entries: readonly ModelItem[], end: number): number {
+  let cut = Math.max(0, end)
+  while (true) {
+    let moved = keepCallsWithResults(entries, cut)
+    while (moved > 0 && !startsStep(entries, moved)) moved--
+    if (moved === cut) return cut
+    cut = moved
+  }
+}
+
 /**
  * Range to summarize when the view exceeds `maxChars`: from the first item after the last summary
- * up to the item before the last input that opened a turn, cut shorter when the summary request,
- * which carries the range, the last summary and the prompt, would itself exceed `maxChars`. A
- * view still too large after one summary gets another on the next step. The range ends before any
- * call whose result lies beyond it, so no call is split from its result. Undefined when nothing
- * can be summarized.
+ * up to the item before the last input that opened a turn. When that range is empty, because one
+ * turn grew alone past the limit through its calls, the range reaches into the turn and stops
+ * before its last response, which stays with its results. The range is cut shorter when the summary
+ * request, which carries the range, the last summary and the prompt, would itself exceed
+ * `maxChars`. A view still too large after one summary gets another on the next step. The range
+ * never splits a response, nor a call from its result. Undefined when nothing can be summarized.
  */
 export function compactionRange(
   items: readonly Item[],
@@ -143,13 +162,20 @@ export function compactionRange(
   if (viewSize(view) <= maxChars) return undefined
   const summary = view.filter((i) => i.kind === 'summary')
   const entries = view.filter((i): i is ModelItem => i.kind !== 'summary')
-  let end = keepCallsWithResults(entries, entries.findLastIndex(opensTurn))
+  let end = cutBefore(entries, entries.findLastIndex(opensTurn))
+  if (end <= 0) {
+    end = cutBefore(
+      entries,
+      entries.findLastIndex((_, i) => isModelOutput(entries[i]) && startsStep(entries, i)),
+    )
+  }
   let size = viewSize(summary) + SUMMARY_PROMPT.length
   for (let i = 0; i < end; i++) {
     size += viewSize([entries[i] as ModelItem])
-    // The first entry is always taken: a range that cannot shrink further is better than none.
-    if (size > maxChars && i > 0) {
-      end = keepCallsWithResults(entries, i)
+    if (size > maxChars) {
+      // A range that cannot shrink further is better than none.
+      const shorter = cutBefore(entries, i)
+      if (shorter > 0) end = shorter
       break
     }
   }

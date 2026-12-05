@@ -45,3 +45,11 @@ describe('deterministicUuid', () => {
     expect(id).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-8[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/)
   })
 })
+
+describe('lone surrogates', () => {
+  it('are hashed, and two strings that differ only by them get different identifiers', () => {
+    expect(deterministicUuid(['\uD83D'])).not.toBe(deterministicUuid(['\uDE00']))
+    expect(deterministicUuid(['\uD83D'])).not.toBe(deterministicUuid(['\uFFFD']))
+    expect(deterministicUuid(['😀'])).toBe(deterministicUuid(['\uD83D\uDE00']))
+  })
+})

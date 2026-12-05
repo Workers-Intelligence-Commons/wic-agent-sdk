@@ -1,6 +1,6 @@
-import { Effect } from 'effect'
+import { Effect, Result } from 'effect'
 
-import { ToolFailed } from './failures.ts'
+import { ToolFailed, type ToolFailure } from './failures.ts'
 import type { ToolsPort } from './ports.ts'
 
 /**
@@ -16,14 +16,22 @@ export function combineTools(...ports: readonly ToolsPort[]): ToolsPort {
         const seen = new Set<string>()
         return all.flat().filter((spec) => !seen.has(spec.name) && Boolean(seen.add(spec.name)))
       }),
+    // A port whose listing fails is skipped, so that it does not stop the calls the other ports
+    // serve; when no other port names the tool, its failure is the call's.
     run: (request) =>
       Effect.gen(function* () {
-        const all = yield* lists(request.conversationId)
-        const index = all.findIndex((specs) => specs.some((s) => s.name === request.tool))
-        const port = ports[index]
-        if (!port)
-          return yield* Effect.fail(new ToolFailed({ message: `No tool named ${request.tool}.` }))
-        return yield* port.run(request)
+        let failure: ToolFailure | undefined
+        for (const port of ports) {
+          const listed = yield* Effect.result(port.list(request.conversationId))
+          if (Result.isFailure(listed)) {
+            failure ??= listed.failure
+            continue
+          }
+          if (listed.success.some((s) => s.name === request.tool)) return yield* port.run(request)
+        }
+        return yield* Effect.fail(
+          failure ?? new ToolFailed({ message: `No tool named ${request.tool}.` }),
+        )
       }),
   }
 }

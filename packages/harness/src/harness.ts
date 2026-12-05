@@ -36,16 +36,21 @@ import {
 import type { State } from './state.ts'
 import type { ToolSpec } from './tools.ts'
 
+/**
+ * Each port takes an Effect adapter or a promise-based one, which the harness wraps itself: a
+ * method may return an Effect (a `Stream` for the model), or a value, a promise or an async
+ * iterable.
+ */
 export type HarnessOptions = HarnessConfig & {
-  model: ModelPort
-  tools: ToolsPort
+  model: ModelAdapter
+  tools: ToolsAdapter
   /**
    * Skills, for example from `skillsKit` of the `./skills` entry point: their list follows the
    * instructions, and their tool joins the application's tools.
    */
   skills?: { instructions: string; tools: ToolsPort }
-  permissions: PermissionsPort
-  journal: JournalPort
+  permissions: PermissionsAdapter
+  journal: JournalAdapter
 }
 
 /** The last event of a call to `send` on the promise side, when it failed. */
@@ -79,10 +84,11 @@ export function createHarness(options: HarnessOptions): Harness {
   const { model, tools, skills, permissions, journal, ...base } = options
   const instructions = [base.instructions, skills?.instructions].filter(Boolean).join('\n\n')
   const config: HarnessConfig = { ...base, ...(instructions ? { instructions } : {}) }
-  const context = Context.make(Model, model).pipe(
-    Context.add(Tools, skills ? combineTools(tools, skills.tools) : tools),
-    Context.add(Permissions, permissions),
-    Context.add(Journal, journal),
+  const ownTools = toolsFromPromise(tools)
+  const context = Context.make(Model, modelFromPromise(model)).pipe(
+    Context.add(Tools, skills ? combineTools(ownTools, skills.tools) : ownTools),
+    Context.add(Permissions, permissionsFromPromise(permissions)),
+    Context.add(Journal, journalFromPromise(journal)),
   )
   // Both entry points report a defect, in an adapter or in the harness, as `AdapterCrashed`.
   const effectSend = (conversationId: string, input: Input) =>
@@ -139,6 +145,29 @@ export function fromPromise<Args extends unknown[], A, F extends Failure>(
     })
 }
 
+/** Like `fromPromise`, except that an Effect returned by `f` is used as it is. */
+function fromEither<Args extends unknown[], A, F extends Failure>(
+  port: PortName,
+  known: Readonly<Record<string, FailureClass<F>>>,
+  f: (signal: AbortSignal, ...args: Args) => Effect.Effect<A, F> | Promise<A> | A,
+): (...args: Args) => Effect.Effect<A, F | AdapterCrashed> {
+  return (...args) =>
+    Effect.suspend(() => {
+      const controller = new AbortController()
+      let result: Effect.Effect<A, F> | Promise<A> | A
+      try {
+        result = f(controller.signal, ...args)
+      } catch (error) {
+        return Effect.fail(toFailure(port, known, error))
+      }
+      if (Effect.isEffect(result)) return result as Effect.Effect<A, F>
+      return Effect.tryPromise({
+        try: async () => result as Promise<A> | A,
+        catch: (error) => toFailure(port, known, error),
+      }).pipe(Effect.onInterrupt(() => Effect.sync(() => controller.abort())))
+    })
+}
+
 function toFailure<F extends Failure>(
   port: PortName,
   known: Readonly<Record<string, FailureClass<F>>>,
@@ -158,7 +187,25 @@ export type PromiseModel = {
   stream: (request: ModelRequest, signal: AbortSignal) => AsyncIterable<ModelEvent>
 }
 
-export function modelFromPromise(adapter: PromiseModel): ModelPort {
+/**
+ * A port as either kind of adapter: each method returns an Effect (a `Stream` for the model), or a
+ * value, a promise or an async iterable. The signal aborts when the work is interrupted.
+ */
+type Either<P, E> = {
+  [K in keyof P]: P[K] extends (...args: infer A) => infer R
+    ? (
+        ...args: A
+      ) => R | (K extends keyof E ? (E[K] extends (...a: never[]) => infer S ? S : never) : never)
+    : P[K]
+}
+
+export type ModelAdapter = Either<PromiseModel, ModelPort>
+export type ToolsAdapter = Either<PromiseTools, ToolsPort>
+export type PermissionsAdapter = Either<PromisePermissions, PermissionsPort>
+export type JournalAdapter = Either<PromiseJournal, JournalPort>
+
+/** Wraps a promise-based model adapter; an Effect one is returned as it is. */
+export function modelFromPromise(adapter: ModelAdapter): ModelPort {
   return {
     contextSize: adapter.contextSize,
     reasoningLevels: adapter.reasoningLevels,
@@ -171,7 +218,8 @@ export function modelFromPromise(adapter: PromiseModel): ModelPort {
             try: () => adapter.stream(request, controller.signal),
             catch: (error) => toFailure('model', { ModelFailed }, error),
           })
-          return Stream.fromAsyncIterable(events, (error) =>
+          if (Stream.isStream(events)) return events as ReturnType<ModelPort['stream']>
+          return Stream.fromAsyncIterable(events as AsyncIterable<ModelEvent>, (error) =>
             toFailure('model', { ModelFailed }, error),
           )
         }),
@@ -184,12 +232,13 @@ export type PromiseTools = {
   run: (request: ToolRequest, signal: AbortSignal) => Promise<ToolRun>
 }
 
-export function toolsFromPromise(adapter: PromiseTools): ToolsPort {
+/** Wraps a promise-based tools adapter; the methods of an Effect one keep their Effects. */
+export function toolsFromPromise(adapter: ToolsAdapter): ToolsPort {
   return {
-    list: fromPromise('tools', { ToolFailed }, (_signal, conversationId: string) =>
+    list: fromEither('tools', { ToolFailed }, (_signal, conversationId: string) =>
       adapter.list(conversationId),
     ),
-    run: fromPromise('tools', { ToolFailed }, (signal, request: ToolRequest) =>
+    run: fromEither('tools', { ToolFailed }, (signal, request: ToolRequest) =>
       adapter.run(request, signal),
     ),
   }
@@ -199,12 +248,11 @@ export type PromisePermissions = {
   check: (request: PermissionRequest) => Promise<PermissionAnswer> | PermissionAnswer
 }
 
-export function permissionsFromPromise(adapter: PromisePermissions): PermissionsPort {
+/** Wraps a promise-based permissions adapter; the method of an Effect one keeps its Effect. */
+export function permissionsFromPromise(adapter: PermissionsAdapter): PermissionsPort {
   return {
-    check: fromPromise(
-      'permissions',
-      { PermissionsFailed },
-      (_signal, request: PermissionRequest) => adapter.check(request),
+    check: fromEither('permissions', { PermissionsFailed }, (_signal, request: PermissionRequest) =>
+      adapter.check(request),
     ),
   }
 }
@@ -220,22 +268,23 @@ export type PromiseJournal = {
   setMeta: (conversationId: string, itemId: string, meta: Meta | undefined) => Promise<void>
 }
 
-export function journalFromPromise(adapter: PromiseJournal): JournalPort {
+/** Wraps a promise-based journal adapter; the methods of an Effect one keep their Effects. */
+export function journalFromPromise(adapter: JournalAdapter): JournalPort {
   const known: Record<string, FailureClass<JournalConflict | JournalFailed>> = {
     JournalConflict,
     JournalFailed,
   }
   return {
-    read: fromPromise('journal', known, (_signal, conversationId: string) =>
+    read: fromEither('journal', known, (_signal, conversationId: string) =>
       adapter.read(conversationId),
     ),
-    append: fromPromise(
+    append: fromEither(
       'journal',
       known,
       (_signal, conversationId: string, expectedLast: string | null, items: readonly Item[]) =>
         adapter.append(conversationId, expectedLast, items),
     ),
-    setMeta: fromPromise(
+    setMeta: fromEither(
       'journal',
       known,
       (_signal, conversationId: string, itemId: string, meta: Meta | undefined) =>

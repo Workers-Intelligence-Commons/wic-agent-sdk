@@ -105,6 +105,8 @@ export type LineageDecision = { answer: 'allow' } | { answer: 'deny'; reason: st
 const deny = (reason: string): LineageDecision => ({ answer: 'deny', reason })
 const ALLOW: LineageDecision = { answer: 'allow' }
 
+export const BUDGET_SPENT = 'The budget for messages between agents in this tree is spent.'
+
 /** The tools whose use counts against the tree's budget. */
 export const SPENDS_BUDGET: readonly LineageTool[] = [CREATE_CHILD, SEND_MESSAGE, ASK]
 
@@ -118,7 +120,7 @@ export const SPENDS_BUDGET: readonly LineageTool[] = [CREATE_CHILD, SEND_MESSAGE
  */
 export function decideLineage(tool: LineageTool, facts: LineageFacts): LineageDecision {
   if (SPENDS_BUDGET.includes(tool) && facts.budgetLeft <= 0) {
-    return deny('The budget for messages between agents in this tree is spent.')
+    return deny(BUDGET_SPENT)
   }
   if (tool === CREATE_CHILD) return ALLOW
   const target = facts.target

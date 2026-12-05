@@ -34,11 +34,15 @@ export { replayConversation, send } from './engine.ts'
 export type {
   Harness,
   HarnessOptions,
+  JournalAdapter,
+  ModelAdapter,
+  PermissionsAdapter,
   PromiseJournal,
   PromiseModel,
   PromisePermissions,
   PromiseTools,
   SendFailed,
+  ToolsAdapter,
 } from './harness.ts'
 export {
   createHarness,

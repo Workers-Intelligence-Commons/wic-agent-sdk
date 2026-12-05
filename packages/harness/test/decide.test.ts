@@ -34,7 +34,7 @@ describe('inputs', () => {
       parts: [{ type: 'text', text: 'Done' }],
     })
     expect(kinds(c.journal)).toEqual(['opened', 'context', 'text', 'agent_message', 'text'])
-    expect(c.state.triggerId).toBe(last(c.journal, 'agent_message')?.id)
+    expect(c.state.trust).toBe('known')
     expect(c.requests[1]?.view.at(-1)).toMatchObject({ kind: 'agent_message', agent: 'child-1' })
   })
 
@@ -193,6 +193,23 @@ describe('awaited calls', () => {
     expect(textOf(last(c.journal, 'tool_result')?.output ?? [])).toBe(
       `${'x'.repeat(10)}\n[40 characters cut]`,
     )
+  })
+  test('a cut never splits a surrogate pair', () => {
+    const c = conversation(
+      {
+        model: (_, n) => (n === 0 ? callTool('k1', 'echo') : say('Done')),
+        tool: () => ({ output: [{ type: 'text', text: 'a😀b' }] }),
+      },
+      { limits: { resultChars: 2 } },
+    )
+    c.send(hello)
+    expect(textOf(last(c.journal, 'tool_result')?.output ?? [])).toBe('a\n[3 characters cut]')
+  })
+
+  test('a lone surrogate in a message is written like any text', () => {
+    const c = conversation({ model: () => say('\uD83D') })
+    c.send({ type: 'message', parts: [{ type: 'text', text: 'broken \uDE00' }] })
+    expect(kinds(c.journal)).toEqual(['opened', 'message', 'text'])
   })
 })
 

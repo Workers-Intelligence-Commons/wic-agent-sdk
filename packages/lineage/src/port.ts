@@ -1,9 +1,9 @@
 // The port through which lineage reaches the application, which stores the tree, runs the
 // conversations and keeps the budget counter.
 
-import { Context, Data, Effect } from 'effect'
+import { Data, Effect } from 'effect'
 
-import type { CallMode, Input } from '@workers-intelligence-commons/harness'
+import type { CallMode, Input, ToolRun } from '@workers-intelligence-commons/harness'
 
 /** The application could not do what lineage asked, for example because a conversation is unknown. */
 export class LineageFailed extends Data.TaggedError('LineageFailed')<{ message: string }> {}
@@ -68,9 +68,21 @@ export type LineagePort = {
   readonly questionsOf: (
     conversationId: string,
   ) => Effect.Effect<readonly Question[], LineageFailure>
+  /**
+   * What a lineage call of the conversation returned, kept by `keepResult`, or `null`. The harness
+   * runs a call again when it could not record its outcome, and lineage then returns this instead
+   * of acting twice.
+   */
+  readonly resultOf: (
+    conversationId: string,
+    callId: string,
+  ) => Effect.Effect<ToolRun | null, LineageFailure>
+  readonly keepResult: (
+    conversationId: string,
+    callId: string,
+    result: ToolRun,
+  ) => Effect.Effect<void, LineageFailure>
 }
-
-export class Lineage extends Context.Service<Lineage, LineagePort>()('wic/lineage/Lineage') {}
 
 type Promised<T> = T extends (...args: infer A) => Effect.Effect<infer R, LineageFailure>
   ? (...args: A) => Promise<R> | R
@@ -116,5 +128,7 @@ export function lineageFromPromise(adapter: PromiseLineage): LineagePort {
     openQuestion: wrap(adapter.openQuestion),
     closeQuestion: wrap(adapter.closeQuestion),
     questionsOf: wrap(adapter.questionsOf),
+    resultOf: wrap(adapter.resultOf),
+    keepResult: wrap(adapter.keepResult),
   }
 }

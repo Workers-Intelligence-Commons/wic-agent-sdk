@@ -30,12 +30,13 @@ export function canonicalJson(value: unknown): string {
 }
 
 // Web Crypto only hashes asynchronously, and the decision logic is synchronous: the UTF-8 encoding
-// and SHA-256 are written here.
+// and SHA-256 are written here. A lone UTF-16 surrogate, which a model or a person can send, is
+// encoded like any other code point below U+10000 (as in WTF-8), so two different strings never
+// hash alike and well-formed text keeps its UTF-8 bytes.
 function utf8(text: string): Uint8Array {
   const out: number[] = []
   for (const char of text) {
     const c = char.codePointAt(0) as number
-    if (c >= 0xd800 && c <= 0xdfff) throw new TypeError('utf8: lone UTF-16 surrogate')
     if (c < 0x80) out.push(c)
     else if (c < 0x800) out.push(0xc0 | (c >> 6), 0x80 | (c & 63))
     else if (c < 0x10000) out.push(0xe0 | (c >> 12), 0x80 | ((c >> 6) & 63), 0x80 | (c & 63))

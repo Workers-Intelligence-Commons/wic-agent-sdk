@@ -42,8 +42,9 @@ export type PermissionsFailure = PermissionsFailed | AdapterCrashed
 export type JournalFailure = JournalConflict | JournalFailed | AdapterCrashed
 
 /**
- * Why a call to `send` ended without a final state. Model and tool failures are not here: they are
- * written into the journal, where the model sees them.
+ * Why a call to `send` ended without a final state. A model failure and a failed tool run are not
+ * here: they are written into the journal, where the model sees them. A tool failure is here when
+ * the tools could not be listed, which leaves nothing to write; the next `send` lists them again.
  */
 export type SendFailure =
   | UnknownCall
@@ -51,3 +52,17 @@ export type SendFailure =
   | JournalFailure
   | PermissionsFailure
   | ToolFailure
+
+/** A failure in one sentence fragment, for a person or a model to read. */
+export function describeFailure(failure: SendFailure | ModelFailure): string {
+  switch (failure._tag) {
+    case 'UnknownCall':
+      return `unknown call ${failure.callId}`
+    case 'JournalConflict':
+      return 'the conversation was written to by someone else'
+    case 'AdapterCrashed':
+      return `the ${failure.port} adapter crashed`
+    default:
+      return failure.message
+  }
+}

@@ -109,7 +109,8 @@ export type ItemBody =
    */
   | { kind: 'tool_result'; callId: string; output: Part[]; isError?: boolean; receipt?: true }
   /** The outcome of a background call, after its receipt. */
-  | { kind: 'tool_outcome'; callId: string; output: Part[]; isError?: boolean }
+  /** `trust` is that of whoever produced the outcome, when the input named it. */
+  | { kind: 'tool_outcome'; callId: string; output: Part[]; isError?: boolean; trust?: Trust }
   | { kind: 'interrupted' }
   /** A resume that lifted a spent model-call budget or a failed model call. */
   | { kind: 'resumed' }

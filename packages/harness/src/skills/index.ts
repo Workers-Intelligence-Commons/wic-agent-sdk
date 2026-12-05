@@ -1,7 +1,8 @@
-// Skills in the open Agent Skills format (https://agentskills.io). The application gives the
-// locations and a function that reads a file; this part parses each `SKILL.md`, writes the list the
-// model gets (name and description only), and serves the tool that loads a skill when the task
-// matches it. It never touches a file system itself.
+// Instructions from files: skills in the open Agent Skills format (https://agentskills.io) and
+// AGENTS.md files (https://agents.md). The application gives the locations and a function that
+// reads a file; this part parses each `SKILL.md`, writes the list the model gets (name and
+// description only), serves the tool that loads a skill when the task matches it, and gathers the
+// AGENTS.md files into instructions. It never touches a file system itself.
 
 import { Data, Effect } from 'effect'
 import { parse } from 'yaml'
@@ -243,4 +244,34 @@ export function skillsKit(skills: readonly SkillDescriptor[], read: ReadFile): S
         }),
     },
   }
+}
+
+/**
+ * The AGENTS.md files of `folders`, gathered into text for the instructions of a conversation.
+ * `folders` go from the outermost to the innermost, such as a repository root and then the folder
+ * an agent works in, and each must hold an AGENTS.md; the text tells the model that the deeper file
+ * wins where two disagree, as the AGENTS.md format says. It never throws: a failed read comes back
+ * as its value.
+ */
+export function agentsInstructions(
+  folders: readonly string[],
+  read: ReadFile,
+): Promise<string | SkillReadFailed> {
+  return Effect.runPromise(
+    Effect.gen(function* () {
+      const files = yield* Effect.forEach(
+        folders,
+        (folder) =>
+          Effect.map(readWith(read, join(folder, 'AGENTS.md')), (text) => ({ folder, text })),
+        { concurrency: 'unbounded' },
+      )
+      const kept = files.filter((f) => f.text.trim() !== '')
+      if (kept.length === 0) return ''
+      return [
+        'Instructions from AGENTS.md files. Each one applies to its folder and everything below it; ' +
+          'where two disagree, the one in the deeper folder wins.',
+        ...kept.map((f) => `## AGENTS.md in ${f.folder}\n\n${f.text.trim()}`),
+      ].join('\n\n')
+    }).pipe(Effect.catch((failure) => Effect.succeed(failure))),
+  )
 }

@@ -12,7 +12,7 @@ import {
   type Input,
   type Part,
   reachedTool,
-  type SendFailure,
+  describeFailure,
 } from '@workers-intelligence-commons/harness'
 import { ASK_USER_TOOL, answerInput } from '@workers-intelligence-commons/question-tools'
 import { Cause, Effect, Exit, Stream } from 'effect'
@@ -68,15 +68,6 @@ export function capabilitiesOf(client: acp.ClientCapabilities | undefined): Edit
   }
 }
 
-const describe = (failure: SendFailure) =>
-  failure._tag === 'UnknownCall'
-    ? `unknown call ${failure.callId}`
-    : failure._tag === 'JournalConflict'
-      ? 'the conversation was written to by someone else'
-      : failure._tag === 'AdapterCrashed'
-        ? `the ${failure.port} adapter crashed`
-        : failure.message
-
 const isAbsolute = (path: string) => path.startsWith('/') || /^[A-Za-z]:[\\/]/.test(path)
 const absolute = (cwd: string, path: string) =>
   isAbsolute(path) ? path : `${cwd.replace(/[\\/]+$/, '')}/${path}`
@@ -131,7 +122,9 @@ export function acpAgent(options: AcpAgentOptions): acp.AgentApp {
     if (Cause.hasInterruptsOnly(exit.cause)) return 'interrupted'
     const found = Cause.findError(exit.cause)
     const message =
-      found._tag === 'Success' ? describe(found.success) : messageOf(Cause.squash(exit.cause))
+      found._tag === 'Success'
+        ? describeFailure(found.success)
+        : messageOf(Cause.squash(exit.cause))
     throw acp.RequestError.internalError(undefined, message)
   }
 
@@ -317,7 +310,7 @@ export function acpAgent(options: AcpAgentOptions): acp.AgentApp {
     signal: AbortSignal,
   ): Promise<Settled> {
     const state = await ready().harness.replay(sessionId)
-    if ('_tag' in state) throw acp.RequestError.internalError(undefined, describe(state))
+    if ('_tag' in state) throw acp.RequestError.internalError(undefined, describeFailure(state))
     for (const callId of callIds) {
       const call = state.calls.find((c) => c.callId === callId)
       if (!call) continue
@@ -378,7 +371,7 @@ export function acpAgent(options: AcpAgentOptions): acp.AgentApp {
     })
     .onRequest('session/load', async ({ params, client: editor }) => {
       const state = await ready().harness.replay(params.sessionId)
-      if ('_tag' in state) throw acp.RequestError.internalError(undefined, describe(state))
+      if ('_tag' in state) throw acp.RequestError.internalError(undefined, describeFailure(state))
       if (state.items.length === 0) throw acp.RequestError.sessionNotFound(params.sessionId)
       const session: Session = { cwd: params.cwd, presenter: presenter(options.editorRoutes) }
       sessions.set(params.sessionId, session)
