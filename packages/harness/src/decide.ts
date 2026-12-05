@@ -6,6 +6,7 @@ import type {
   FreeText,
   Item,
   ItemBody,
+  ModelFailureRecord,
   ModelUsage,
   Part,
   PermissionAnswer,
@@ -118,7 +119,12 @@ export type Report = (
       specs?: readonly ToolSpec[] | undefined
       usage?: ModelUsage | undefined
     }
-  | { type: 'model_failed'; error: string; usage?: ModelUsage | undefined }
+  | {
+      type: 'model_failed'
+      error: string
+      failure?: ModelFailureRecord | undefined
+      usage?: ModelUsage | undefined
+    }
   | { type: 'tool_done'; callId: string; output: Part[]; isError?: boolean }
   /**
    * The tool will deliver its outcome later, as an input. `limitMs` is how long a background call
@@ -454,6 +460,7 @@ export function record(state: State, report: Report, limits: Limits = {}): Item[
       w.add({
         kind: 'model_failed',
         error: report.error,
+        ...(report.failure ? { failure: report.failure } : {}),
         ...(report.usage ? { usage: report.usage } : {}),
       })
       break

@@ -3,6 +3,8 @@
 
 import { Data } from 'effect'
 
+import type { ModelFailureRecord } from './journal.ts'
+
 export type PortName = 'model' | 'tools' | 'permissions' | 'journal'
 
 /**
@@ -83,5 +85,24 @@ export function describeFailure(failure: SendFailure | ModelFailure): string {
       return `the ${failure.port} adapter crashed`
     default:
       return failure.message
+  }
+}
+
+/** What the journal keeps of a model failure. */
+export function failureRecord(failure: ModelFailure): ModelFailureRecord {
+  switch (failure._tag) {
+    case 'ModelFailed': {
+      const { retryable, status, code } = failure
+      return {
+        _tag: 'ModelFailed',
+        retryable,
+        ...(status !== undefined ? { status } : {}),
+        ...(code !== undefined ? { code } : {}),
+      }
+    }
+    case 'ModelCutShort':
+      return { _tag: 'ModelCutShort', reason: failure.reason }
+    case 'AdapterCrashed':
+      return { _tag: 'AdapterCrashed' }
   }
 }

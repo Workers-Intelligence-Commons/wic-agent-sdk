@@ -132,7 +132,7 @@ A test checks this rule: in every conversation, request n + 1 starts with reques
 
 A model adapter streams a response and reports the tokens the provider counted for it: input, output, cache read and cache write. Every adapter reports them, and the harness writes them into the journal with the response, so an application reads what a conversation cost from its journal alone.
 
-A model failure is structured. It carries the provider's status and error code when the provider gives them, and says whether the same request may succeed later, so the application tells a rate limit from a bad request without reading a message. A response that the provider cut short, at its output token limit or by a content filter, is a failure of its own and never a normal end. None of its parts reaches the harness, so a truncated tool call never runs.
+A model failure is structured. It carries the provider's status and error code when the provider gives them, and says whether the same request may succeed later, so the application tells a rate limit from a bad request without reading a message. The journal keeps that structure with the failed call, so a replay tells them apart too. A response that the provider cut short, at its output token limit or by a content filter, is a failure of its own and never a normal end. None of its parts reaches the harness, so a truncated tool call never runs.
 
 ### Compaction and context size
 

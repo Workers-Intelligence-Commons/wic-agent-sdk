@@ -16,6 +16,7 @@ import {
 } from './decide.ts'
 import {
   describeFailure,
+  failureRecord,
   InvalidInput,
   type ModelFailure,
   type SendFailure,
@@ -24,7 +25,7 @@ import {
 } from './failures.ts'
 import { closestReasoning, compactionThreshold } from './fit.ts'
 import { deterministicUuid } from './ids.ts'
-import type { FreeText, Item, ModelUsage, Part, ToolMode } from './journal.ts'
+import type { FreeText, Item, ModelFailureRecord, ModelUsage, Part, ToolMode } from './journal.ts'
 import { Journal, Model, type ModelRequest, Permissions, type ToolRun, Tools } from './ports.ts'
 import { type CallState, extend, replay, type State } from './state.ts'
 import {
@@ -156,10 +157,12 @@ export const run = (
               return deltas ? emit(event) : Effect.void
           }
         }),
-        Effect.as<{ parts: AssistantPart[] } | { failure: string }>({ parts }),
+        Effect.as<{ parts: AssistantPart[] } | { failure: string; record?: ModelFailureRecord }>({
+          parts,
+        }),
         Effect.catch((failure: ModelFailure) =>
           emit({ type: 'port_failure', failure }).pipe(
-            Effect.as({ failure: describeFailure(failure) }),
+            Effect.as({ failure: describeFailure(failure), record: failureRecord(failure) }),
           ),
         ),
         Effect.map((answer) => ({ ...answer, usage })),
@@ -316,7 +319,13 @@ export const run = (
             record(
               state,
               failure !== undefined
-                ? { type: 'model_failed', error: failure, usage, at }
+                ? {
+                    type: 'model_failed',
+                    error: failure,
+                    failure: 'record' in answer ? answer.record : undefined,
+                    usage,
+                    at,
+                  }
                 : { type: 'summary', from: step.from, to: step.to, summary, usage, at },
             ),
           )
@@ -340,6 +349,7 @@ export const run = (
               record(state, {
                 type: 'model_failed',
                 error: answer.failure,
+                failure: answer.record,
                 usage: answer.usage,
                 at,
               }),

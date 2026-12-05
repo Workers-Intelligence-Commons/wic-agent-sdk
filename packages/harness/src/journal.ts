@@ -16,6 +16,16 @@ export type Meta = Record<string, unknown>
 export type ModelUsage = { input: number; output: number; cacheRead: number; cacheWrite: number }
 
 /**
+ * A model failure as the journal keeps it, so that a replay tells a rate limit from a bad request:
+ * the fields of the `ModelFailed` or `ModelCutShort` the model port reported, without the message,
+ * or only the tag of an adapter that crashed.
+ */
+export type ModelFailureRecord =
+  | { _tag: 'ModelFailed'; retryable: boolean; status?: number; code?: string }
+  | { _tag: 'ModelCutShort'; reason: 'output_limit' | 'content_filter' | 'other' }
+  | { _tag: 'AdapterCrashed' }
+
+/**
  * How much the model reasons before it answers, chosen with each message from the person. Each
  * adapter maps it to what its provider accepts; `off` asks for no reasoning.
  */
@@ -155,8 +165,12 @@ export type ItemBody =
   | { kind: 'interrupted' }
   /** A resume that lifted a spent model-call budget or a failed model call. */
   | { kind: 'resumed' }
-  /** `usage` counts the tokens the failed call spent, when the model reported them. */
-  | { kind: 'model_failed'; error: string; usage?: ModelUsage }
+  /**
+   * `error` describes the failure for a reader. `failure` is what the model port reported, absent
+   * when the harness itself refused the response, as an empty summary. `usage` counts the tokens
+   * the failed call spent, when the model reported them.
+   */
+  | { kind: 'model_failed'; error: string; failure?: ModelFailureRecord; usage?: ModelUsage }
   /**
    * Replaces the items from `from` to `to` with `summary` in what the model sees. `usage` counts
    * the tokens of the call that wrote the summary.

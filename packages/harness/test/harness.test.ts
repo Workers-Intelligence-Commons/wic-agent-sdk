@@ -330,7 +330,12 @@ describe('send', () => {
       type: 'port_failure',
       failure: new ModelFailed({ message: 'slow down', status: 429, retryable: true }),
     })
-    expect(last(w.items(), 'model_failed')).toMatchObject({ error: 'slow down', usage: spent })
+    // A replay tells a rate limit from a bad request by the journal alone.
+    expect(last(replay(w.items()).items, 'model_failed')).toMatchObject({
+      error: 'slow down',
+      failure: { _tag: 'ModelFailed', status: 429, retryable: true },
+      usage: spent,
+    })
   })
 
   test('a response cut short writes none of its parts, so a truncated call never runs', async () => {
@@ -339,6 +344,10 @@ describe('send', () => {
     })
     const events = await w.send(hello)
     expect(kinds(w.items())).toEqual(['opened', 'message', 'model_failed'])
+    expect(last(w.items(), 'model_failed')?.failure).toEqual({
+      _tag: 'ModelCutShort',
+      reason: 'output_limit',
+    })
     expect(w.runs).toEqual([])
     expect(events).toContainEqual({
       type: 'port_failure',
