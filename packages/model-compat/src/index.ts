@@ -155,8 +155,8 @@ export function openResponsesModel(options: OpenResponsesModelOptions): ModelPor
     const sse = createSseDecoder()
     const decoder = createOpenResponsesDecoder({ provider })
     /**
-     * The events of a piece of the stream. A response cut short fails without its parts, but
-     * after its usage, which the tokens it spent still count.
+     * The events of a piece of the stream. A response cut short or failed fails without its parts,
+     * but after its usage, which the tokens it spent still count.
      */
     const decode = (text: string): Stream.Stream<ModelEvent, ModelFailed | ModelCutShort> => {
       const out: ModelEvent[] = []
@@ -172,12 +172,16 @@ export function openResponsesModel(options: OpenResponsesModelOptions): ModelPor
         const chunks = decoder.push(event)
         const failed = chunks.find((c) => c.type === 'failed')
         if (failed) {
-          return Stream.fail(
-            new ModelFailed({
-              message: failed.message,
-              ...(failed.code ? { code: failed.code } : {}),
-              retryable: failed.code !== null && RETRYABLE_CODES.has(failed.code),
-            }),
+          const usage: ModelEvent[] = failed.usage ? [{ type: 'usage', usage: failed.usage }] : []
+          return Stream.concat(
+            Stream.fromIterable([...out, ...usage]),
+            Stream.fail(
+              new ModelFailed({
+                message: failed.message,
+                ...(failed.code ? { code: failed.code } : {}),
+                retryable: failed.code !== null && RETRYABLE_CODES.has(failed.code),
+              }),
+            ),
           )
         }
         const done = chunks.find((c) => c.type === 'done')

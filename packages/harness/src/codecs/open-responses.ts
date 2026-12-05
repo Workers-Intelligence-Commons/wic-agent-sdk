@@ -188,7 +188,7 @@ function toUsage(usage: ResponseUsage | null | undefined): ModelUsage | undefine
 export type OpenResponsesChunk =
   | ModelEvent
   | { type: 'done'; incomplete?: string; usage?: ModelUsage }
-  | { type: 'failed'; code: string | null; message: string }
+  | { type: 'failed'; code: string | null; message: string; usage?: ModelUsage }
 
 type OutputItem = {
   type?: string
@@ -310,15 +310,18 @@ export function createOpenResponsesDecoder(options: { provider: string }) {
             },
           ]
         }
-        case 'response.failed':
+        case 'response.failed': {
           finished = true
+          const usage = toUsage(e.response?.usage)
           return [
             {
               type: 'failed',
               code: e.response?.error?.code ?? null,
               message: e.response?.error?.message ?? 'The response failed.',
+              ...(usage ? { usage } : {}),
             },
           ]
+        }
         case 'error':
           finished = true
           return [

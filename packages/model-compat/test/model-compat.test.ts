@@ -308,6 +308,29 @@ describe('openResponsesModel', () => {
     )
   })
 
+  test('a failed response reports its usage before it fails', async () => {
+    const { fetch } = fakeFetch([
+      () =>
+        streamResponse([
+          {
+            type: 'response.failed',
+            response: {
+              error: { code: 'server_error', message: 'it broke' },
+              usage: { input_tokens: 12, output_tokens: 3 },
+            },
+          },
+        ]),
+    ])
+    const events: unknown[] = []
+    const exit = await Effect.runPromiseExit(
+      Stream.runForEach(model(fetch).stream(request), (e) => Effect.sync(() => events.push(e))),
+    )
+    expect(events).toEqual([
+      { type: 'usage', usage: { input: 12, output: 3, cacheRead: 0, cacheWrite: 0 } },
+    ])
+    expect(failureOf(exit)).toMatchObject({ _tag: 'ModelFailed', code: 'server_error' })
+  })
+
   test('fails when the stream ends without a final response', async () => {
     const { fetch } = fakeFetch([
       () => streamResponse([{ type: 'response.output_text.delta', delta: 'cut' }]),
