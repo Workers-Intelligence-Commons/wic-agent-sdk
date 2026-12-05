@@ -35,7 +35,7 @@ export type State = {
   failed: boolean
   /**
    * Trust of what triggered the turn: a message from the person counts as `owner`; context, an
-   * agent message and an outcome that names its trust bring their own.
+   * agent message and a result or outcome that names its trust bring their own.
    */
   trust: Trust
 }
@@ -111,11 +111,15 @@ function apply(state: State, item: Item): State {
         ...(item.deadline !== undefined ? { deadline: item.deadline } : {}),
       }))
     case 'tool_result':
-      return updateCall({ ...s, needsAnswer: true }, item.callId, (c) => ({
-        ...c,
-        running: item.receipt === true && c.running,
-        result: item.receipt ? 'receipt' : 'final',
-      }))
+      return updateCall(
+        { ...s, needsAnswer: true, trust: item.trust ?? s.trust },
+        item.callId,
+        (c) => ({
+          ...c,
+          running: item.receipt === true && c.running,
+          result: item.receipt ? 'receipt' : 'final',
+        }),
+      )
     case 'tool_outcome':
       return updateCall(
         { ...s, needsAnswer: true, trust: item.trust ?? s.trust },

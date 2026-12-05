@@ -209,16 +209,10 @@ function close(
   isError: boolean,
   trust?: Trust,
 ) {
-  const error = isError ? { isError: true } : {}
-  if (call.result === 'none') w.add({ kind: 'tool_result', callId: call.callId, output, ...error })
+  const extra = { ...(isError ? { isError: true } : {}), ...(trust ? { trust } : {}) }
+  if (call.result === 'none') w.add({ kind: 'tool_result', callId: call.callId, output, ...extra })
   else if (call.result === 'receipt' && !call.outcome) {
-    w.add({
-      kind: 'tool_outcome',
-      callId: call.callId,
-      output,
-      ...error,
-      ...(trust ? { trust } : {}),
-    })
+    w.add({ kind: 'tool_outcome', callId: call.callId, output, ...extra })
   }
 }
 

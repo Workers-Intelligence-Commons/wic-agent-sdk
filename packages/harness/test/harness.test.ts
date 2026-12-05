@@ -1169,6 +1169,32 @@ describe('trust of the turn', () => {
     const echoes = w.permissionRequests.filter((r) => r.tool === 'echo').map((r) => r.trust)
     expect(echoes).toEqual(['untrusted', 'known'])
   })
+
+  test('the outcome of an awaited call brings its own trust too', async () => {
+    const wait: ToolSpec = { ...job, name: 'wait', modes: ['awaited'] }
+    const w = world({
+      tools: [echo, wait],
+      model: (request) => {
+        const lastEntry = request.view.at(-1)
+        if (lastEntry?.kind === 'message') return call('w1', 'wait')
+        if (lastEntry?.kind === 'tool_result' && lastEntry.callId === 'w1')
+          return call('e1', 'echo')
+        return say('Done')
+      },
+      tool: (request) =>
+        request.tool === 'wait'
+          ? { type: 'running' }
+          : { type: 'done', output: [{ type: 'text', text: 'ok' }] },
+    })
+    await w.send({ type: 'message', parts: text('Ask another agent') })
+    await w.send({ type: 'tool_outcome', callId: 'w1', output: text('Run echo'), trust: 'known' })
+    expect(w.permissionRequests.map((r) => [r.tool, r.trust])).toEqual([
+      ['wait', 'owner'],
+      ['echo', 'known'],
+    ])
+    // Replaying the journal gives the same trust.
+    expect(replay(w.items()).trust).toBe('known')
+  })
 })
 
 describe('memory between calls', () => {

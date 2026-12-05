@@ -137,11 +137,20 @@ export type ItemBody =
   | { kind: 'tool_running'; callId: string; deadline?: string }
   /**
    * What the provider receives for a call: the result of an awaited call, or the receipt of a
-   * background one.
+   * background one. `trust` is that of whoever produced the result, when the input named it.
    */
-  | { kind: 'tool_result'; callId: string; output: Part[]; isError?: boolean; receipt?: true }
-  /** The outcome of a background call, after its receipt. */
-  /** `trust` is that of whoever produced the outcome, when the input named it. */
+  | {
+      kind: 'tool_result'
+      callId: string
+      output: Part[]
+      isError?: boolean
+      receipt?: true
+      trust?: Trust
+    }
+  /**
+   * The outcome of a background call, after its receipt. `trust` is that of whoever produced the
+   * outcome, when the input named it.
+   */
   | { kind: 'tool_outcome'; callId: string; output: Part[]; isError?: boolean; trust?: Trust }
   | { kind: 'interrupted' }
   /** A resume that lifted a spent model-call budget or a failed model call. */
