@@ -1,0 +1,350 @@
+// The ACP agent end to end: a scripted editor talks to the agent in the same process, over a real
+// harness with a scripted model and the in-memory journal.
+
+import { describe, expect, test } from 'bun:test'
+
+import * as acp from '@agentclientprotocol/sdk'
+import {
+  type AssistantPart,
+  combineTools,
+  createHarness,
+  type Item,
+  memoryJournal,
+  type ModelEvent,
+  type ModelRequest,
+  modelFromPromise,
+  type PermissionAnswer,
+  permissionsFromPromise,
+  type ToolsPort,
+} from '@workers-intelligence-commons/harness'
+import { askUserTools } from '@workers-intelligence-commons/question-tools'
+
+import { acpAgent, type EditorCapabilities, editorTools } from '../src/index.ts'
+
+type Script = (request: ModelRequest, n: number, signal: AbortSignal) => Promise<ModelEvent[]>
+
+const parts = (...list: AssistantPart[]): ModelEvent[] =>
+  list.map((part) => ({ type: 'part', part }))
+const text = (t: string): AssistantPart => ({ type: 'text', text: t })
+const call = (callId: string, tool: string, input: unknown): AssistantPart => ({
+  type: 'tool_call',
+  callId,
+  tool,
+  input,
+})
+
+/** The text of the last tool result the model was shown. */
+const lastResult = (request: ModelRequest) => {
+  const entry = request.view.findLast((e) => e.kind === 'tool_result')
+  return entry && 'output' in entry
+    ? entry.output.map((p) => (p.type === 'text' ? p.text : '')).join('')
+    : undefined
+}
+
+type Setup = {
+  script: Script
+  permission?: (tool: string) => PermissionAnswer
+  freeText?: 'direct' | 'private'
+  client?: (app: acp.ClientApp) => acp.ClientApp
+  capabilities?: acp.ClientCapabilities
+  tools?: (editor: EditorCapabilities) => ToolsPort
+}
+
+const prompt = (ctx: acp.ClientContext, t: string) =>
+  ctx.request('session/prompt', { sessionId: 'c1', prompt: [{ type: 'text', text: t }] })
+const open = (ctx: acp.ClientContext) =>
+  ctx.request('session/new', { cwd: '/work', mcpServers: [] })
+
+function setup(options: Setup) {
+  const journal = memoryJournal()
+  const updates: acp.SessionUpdate[] = []
+  let clock = Date.parse('2026-01-01T00:00:00.000Z')
+  let calls = 0
+  const agent = acpAgent({
+    harness: (editor) =>
+      createHarness({
+        model: modelFromPromise({
+          contextSize: 100_000,
+          reasoningLevels: [],
+          stream: async function* (request, signal) {
+            yield* await options.script(request, calls++, signal)
+          },
+        }),
+        tools: options.tools?.(editor) ?? combineTools(editorTools(editor), askUserTools),
+        permissions: permissionsFromPromise({
+          check: (request) => options.permission?.(request.tool) ?? { answer: 'allow' },
+        }),
+        journal,
+        ...(options.freeText ? { freeText: options.freeText } : {}),
+      }),
+    now: () => new Date((clock += 1000)).toISOString(),
+    newConversationId: () => 'c1',
+  })
+  const client = (options.client ?? ((app) => app))(
+    acp.client().onNotification('session/update', ({ params }) => {
+      updates.push(params.update)
+    }),
+  )
+  const run = <T>(op: (editor: acp.ClientContext) => Promise<T>) =>
+    client.connectWith(agent, async (ctx) => {
+      await ctx.request('initialize', {
+        protocolVersion: acp.PROTOCOL_VERSION,
+        clientCapabilities: options.capabilities ?? {
+          fs: { readTextFile: true, writeTextFile: true },
+          terminal: true,
+        },
+      })
+      return op(ctx)
+    })
+  return { journal, updates, run, prompt, open, items: () => journal.items('c1') }
+}
+
+const kinds = (items: Item[]) => items.map((i) => i.kind)
+
+describe('a prompt', () => {
+  test('streams the answer and ends the turn', async () => {
+    const s = setup({
+      script: async () => [
+        { type: 'text_delta', text: 'Hel' },
+        { type: 'text_delta', text: 'lo' },
+        ...parts(text('Hello')),
+      ],
+    })
+    const response = await s.run(async (ctx) => {
+      expect((await s.open(ctx)).sessionId).toBe('c1')
+      return s.prompt(ctx, 'Hi')
+    })
+    expect(response.stopReason).toBe('end_turn')
+    expect(s.updates).toEqual([
+      { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Hel' } },
+      { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'lo' } },
+    ])
+    expect(kinds(s.items())).toEqual(['opened', 'message', 'text'])
+  })
+
+  test('shows a text the model did not stream', async () => {
+    const s = setup({ script: async () => parts(text('Whole')) })
+    await s.run(async (ctx) => (await s.open(ctx), s.prompt(ctx, 'Hi')))
+    expect(s.updates).toEqual([
+      { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Whole' } },
+    ])
+  })
+
+  test('in the private mode, only what the agent says reaches the person', async () => {
+    const s = setup({
+      freeText: 'private',
+      script: async (_r, n) =>
+        n === 0 ? parts(text('thinking'), call('k1', 'say', { text: 'Hi there' })) : [],
+    })
+    await s.run(async (ctx) => (await s.open(ctx), s.prompt(ctx, 'Hi')))
+    expect(s.updates).toEqual([
+      { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'thinking' } },
+      { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Hi there' } },
+    ])
+  })
+})
+
+describe('editor tools', () => {
+  test('a file is read through the editor and its content goes back to the model', async () => {
+    const reads: acp.ReadTextFileRequest[] = []
+    const s = setup({
+      script: async (request, n) =>
+        n === 0
+          ? parts(call('k1', 'read_text_file', { path: 'a.txt' }))
+          : parts(text(`got ${lastResult(request)}`)),
+      client: (app) =>
+        app.onRequest('fs/read_text_file', ({ params }) => {
+          reads.push(params)
+          return { content: 'file body' }
+        }),
+    })
+    const response = await s.run(async (ctx) => (await s.open(ctx), s.prompt(ctx, 'Read it')))
+    expect(response.stopReason).toBe('end_turn')
+    expect(reads).toEqual([{ sessionId: 'c1', path: '/work/a.txt' }])
+    expect(s.items().at(-1)).toMatchObject({ kind: 'text', text: 'got file body' })
+    const statuses = s.updates.flatMap((u) =>
+      u.sessionUpdate === 'tool_call' || u.sessionUpdate === 'tool_call_update' ? [u.status] : [],
+    )
+    expect(statuses).toEqual(['pending', 'in_progress', 'in_progress', 'completed'])
+  })
+
+  test('an editor failure becomes an error the model reads', async () => {
+    const s = setup({
+      script: async (request, n) =>
+        n === 0
+          ? parts(call('k1', 'write_text_file', { path: '/x', content: 'y' }))
+          : parts(text(String(lastResult(request)))),
+      client: (app) =>
+        app.onRequest('fs/write_text_file', () => {
+          throw acp.RequestError.internalError(undefined, 'disk full')
+        }),
+    })
+    await s.run(async (ctx) => (await s.open(ctx), s.prompt(ctx, 'Write')))
+    const result = s.items().find((i) => i.kind === 'tool_result')
+    expect(result).toMatchObject({ isError: true })
+  })
+
+  test('a command runs in an editor terminal', async () => {
+    const released: string[] = []
+    const s = setup({
+      script: async (request, n) =>
+        n === 0
+          ? parts(call('k1', 'run_command', { command: 'ls', args: ['-a'] }))
+          : parts(text(String(lastResult(request)))),
+      client: (app) =>
+        app
+          .onRequest('terminal/create', ({ params }) => {
+            expect(params).toMatchObject({ command: 'ls', args: ['-a'], cwd: '/work' })
+            return { terminalId: 't1' }
+          })
+          .onRequest('terminal/wait_for_exit', () => ({ exitCode: 0 }))
+          .onRequest('terminal/output', () => ({ output: 'a b', truncated: false }))
+          .onRequest('terminal/release', ({ params }) => {
+            released.push(params.terminalId)
+            return {}
+          }),
+    })
+    await s.run(async (ctx) => (await s.open(ctx), s.prompt(ctx, 'List')))
+    expect(released).toEqual(['t1'])
+    expect(s.items().at(-1)).toMatchObject({ kind: 'text', text: 'a b\n[exit code: 0]' })
+  })
+
+  test('the editor offers only the tools its capabilities allow', async () => {
+    let offered: string[] = []
+    const s = setup({
+      capabilities: { fs: { readTextFile: true } },
+      script: async (request) => {
+        offered = request.tools.map((t) => t.name)
+        return parts(text('ok'))
+      },
+    })
+    await s.run(async (ctx) => (await s.open(ctx), s.prompt(ctx, 'Hi')))
+    expect(offered).toEqual(['read_text_file', 'ask_user'])
+  })
+})
+
+/** An editor that answers every permission request with `optionId`. */
+const refused = (optionId: string) =>
+  setup({
+    permission: () => ({ answer: 'pending' }),
+    script: async (request, n) =>
+      n === 0
+        ? parts(call('k1', 'write_text_file', { path: '/x', content: 'y' }))
+        : parts(text(String(lastResult(request)))),
+    client: (app) =>
+      app
+        .onRequest('session/request_permission', ({ params }) => {
+          expect(params.toolCall.toolCallId).toBe('k1')
+          return { outcome: { outcome: 'selected', optionId } }
+        })
+        .onRequest('fs/write_text_file', () => ({})),
+  })
+
+describe('permissions', () => {
+  test('a pending permission is asked of the editor, and a refusal reaches the model', async () => {
+    const s = refused('reject')
+    await s.run(async (ctx) => (await s.open(ctx), s.prompt(ctx, 'Write')))
+    expect(s.items().find((i) => i.kind === 'permission' && i.answer === 'deny')).toMatchObject({
+      decidedBy: 'editor',
+    })
+    expect(s.items().at(-1)).toMatchObject({
+      kind: 'text',
+      text: 'Permission denied: The person refused in the editor.',
+    })
+  })
+
+  test('an allowed call then runs on the editor', async () => {
+    const s = refused('allow')
+    await s.run(async (ctx) => (await s.open(ctx), s.prompt(ctx, 'Write')))
+    expect(s.items().at(-1)).toMatchObject({ kind: 'text', text: 'Written: /x' })
+  })
+})
+
+describe('questions', () => {
+  test('a yes-or-no question is asked as a permission request', async () => {
+    const s = setup({
+      script: async (request, n) =>
+        n === 0
+          ? parts(call('k1', 'ask_user', { kind: 'confirm', question: 'Go?' }))
+          : parts(text(String(lastResult(request)))),
+      client: (app) =>
+        app.onRequest('session/request_permission', () => ({
+          outcome: { outcome: 'selected', optionId: 'yes' },
+        })),
+    })
+    await s.run(async (ctx) => (await s.open(ctx), s.prompt(ctx, 'Ask')))
+    expect(s.items().at(-1)).toMatchObject({ kind: 'text', text: 'Yes.' })
+  })
+
+  test('without forms, a free-text question ends in an error the model reads', async () => {
+    const s = setup({
+      script: async (request, n) =>
+        n === 0
+          ? parts(call('k1', 'ask_user', { kind: 'text', question: 'Name?' }))
+          : parts(text(String(lastResult(request)))),
+    })
+    await s.run(async (ctx) => (await s.open(ctx), s.prompt(ctx, 'Ask')))
+    expect(s.items().at(-1)).toMatchObject({
+      kind: 'text',
+      text: 'The editor cannot show this kind of question.',
+    })
+  })
+})
+
+describe('cancel', () => {
+  test('interrupts the model and ends the turn as cancelled', async () => {
+    const streaming = Promise.withResolvers<void>()
+    const s = setup({
+      script: (_r, _n, signal) =>
+        new Promise((_resolve, reject) => {
+          streaming.resolve()
+          signal.addEventListener('abort', () => reject(new Error('aborted')))
+        }),
+    })
+    const response = await s.run(async (ctx) => {
+      await s.open(ctx)
+      const pending = s.prompt(ctx, 'Hi')
+      await streaming.promise
+      await ctx.notify('session/cancel', { sessionId: 'c1' })
+      return pending
+    })
+    expect(response.stopReason).toBe('cancelled')
+    expect(kinds(s.items())).toEqual(['opened', 'message', 'interrupted'])
+  })
+
+  test('a cancelled permission request interrupts the waiting call', async () => {
+    const s = setup({
+      permission: () => ({ answer: 'pending' }),
+      script: async () => parts(call('k1', 'write_text_file', { path: '/x', content: 'y' })),
+      client: (app) =>
+        app.onRequest('session/request_permission', () => ({ outcome: { outcome: 'cancelled' } })),
+    })
+    const response = await s.run(async (ctx) => (await s.open(ctx), s.prompt(ctx, 'Write')))
+    expect(response.stopReason).toBe('cancelled')
+    expect(s.items().at(-1)?.kind).toBe('interrupted')
+    expect(s.items().find((i) => i.kind === 'tool_result')).toMatchObject({ isError: true })
+  })
+})
+
+describe('load', () => {
+  test('replays the conversation to the editor', async () => {
+    const s = setup({ script: async () => parts(text('Hello')) })
+    await s.run(async (ctx) => (await s.open(ctx), s.prompt(ctx, 'Hi')))
+    s.updates.length = 0
+    await s.run((ctx) =>
+      ctx.request('session/load', { sessionId: 'c1', cwd: '/work', mcpServers: [] }),
+    )
+    expect(s.updates).toEqual([
+      { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'Hi' } },
+      { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Hello' } },
+    ])
+  })
+
+  test('an unknown conversation is not found', async () => {
+    const s = setup({ script: async () => [] })
+    const loaded = s.run((ctx) =>
+      ctx.request('session/load', { sessionId: 'nope', cwd: '/work', mcpServers: [] }),
+    )
+    await expect(loaded).rejects.toThrow()
+  })
+})
