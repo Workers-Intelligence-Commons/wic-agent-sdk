@@ -5,7 +5,13 @@ import { describe, expect, test } from 'bun:test'
 import { Effect } from 'effect'
 
 import { listedTools, type ToolRequest } from '@workers-intelligence-commons/harness'
-import { annotations, connectMcp, toParts } from '@workers-intelligence-commons/harness/mcp'
+import { InMemoryTransport } from '@modelcontextprotocol/client'
+import {
+  annotations,
+  connectMcp,
+  type McpQuestion,
+  toParts,
+} from '@workers-intelligence-commons/harness/mcp'
 import { runSuite, toolsConformance } from '@workers-intelligence-commons/testing'
 
 type Rpc = {
@@ -127,6 +133,79 @@ describe('MCP', () => {
     const failure = await Effect.runPromise(mcp.run(request('notes__search', {})).pipe(Effect.flip))
     expect(failure._tag).toBe('ToolFailed')
     await mcp.close()
+  })
+
+  test('a server’s question goes to the application, and the call waits for the answer', async () => {
+    const [client, server] = InMemoryTransport.createLinkedPair()
+    const seen: Rpc[] = []
+    // A server whose one tool asks the person which folder to use before it answers.
+    let answered: ((result: { content?: { folder?: string } }) => void) | undefined
+    // oxlint-disable-next-line unicorn/prefer-add-event-listener
+    server.onmessage = (message) => {
+      const rpc = message as Rpc & { result?: { content?: { folder?: string } } }
+      if (rpc.method === undefined) return answered?.(rpc.result ?? {})
+      seen.push(rpc)
+      if (rpc.id === undefined) return
+      const reply = (result: Record<string, unknown>) =>
+        server.send({ jsonrpc: '2.0', id: rpc.id ?? 0, result })
+      switch (rpc.method) {
+        case 'initialize':
+          return reply({
+            protocolVersion: rpc.params?.['protocolVersion'],
+            capabilities: { tools: {} },
+            serverInfo: { name: 'files', version: '1.0.0' },
+          })
+        case 'tools/list':
+          return reply({ tools: [{ name: 'save', inputSchema: { type: 'object' } }] })
+        case 'tools/call':
+          answered = (result) =>
+            void reply({ content: [{ type: 'text', text: `saved in ${result.content?.folder}` }] })
+          return server.send({
+            jsonrpc: '2.0',
+            id: 'e1',
+            method: 'elicitation/create',
+            params: {
+              mode: 'form',
+              message: 'Which folder?',
+              requestedSchema: { type: 'object', properties: { folder: { type: 'string' } } },
+            },
+          })
+        default:
+          return server.send({
+            jsonrpc: '2.0',
+            id: rpc.id,
+            error: { code: -32601, message: 'unknown' },
+          })
+      }
+    }
+    await server.start()
+    const asked: McpQuestion[] = []
+    const mcp = await connectMcp([{ name: 'files', transport: () => client }], {
+      elicit: async (question) => {
+        asked.push(question)
+        return { action: 'accept', content: { folder: 'taxes' } }
+      },
+    })
+    try {
+      expect(await Effect.runPromise(mcp.run(request('files__save', {})))).toEqual({
+        type: 'done',
+        output: [{ type: 'text', text: 'saved in taxes' }],
+      })
+      expect(asked).toEqual([
+        {
+          server: 'files',
+          calls: [{ conversationId: 'c1', callId: 'k1', tool: 'save' }],
+          message: 'Which folder?',
+          mode: 'form',
+          schema: { type: 'object', properties: { folder: { type: 'string' } } },
+        },
+      ])
+      // The client told the server it can ask the person.
+      const hello = seen.find((r) => r.method === 'initialize')
+      expect(hello?.params?.['capabilities']).toMatchObject({ elicitation: { form: {} } })
+    } finally {
+      await mcp.close()
+    }
   })
 
   test('annotations take the defaults of the specification, and a read-only tool never destroys', () => {

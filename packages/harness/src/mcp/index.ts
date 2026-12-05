@@ -10,7 +10,7 @@ import { Effect } from 'effect'
 
 import { ToolFailed } from '../failures.ts'
 import type { Meta, Part } from '../journal.ts'
-import type { ToolRun, ToolsPort } from '../ports.ts'
+import type { ToolRequest, ToolRun, ToolsPort } from '../ports.ts'
 import type { ToolAnnotations, ToolSpec } from '../tools.ts'
 
 export type Fetch = (input: string | URL | Request, init?: RequestInit) => Promise<Response>
@@ -40,9 +40,34 @@ export type McpServer = {
     }
 )
 
+/**
+ * A question an MCP server asks the person while one of its tools runs (MCP elicitation). In the
+ * form mode, `schema` is the JSON schema of the answer; in the URL mode, the person opens `url`.
+ */
+export type McpQuestion = {
+  server: string
+  /**
+   * The calls running on that server when it asked. The protocol does not say which one asked, so
+   * when several run at once, the application tells them apart or asks about all of them.
+   */
+  calls: readonly { conversationId: string; callId: string; tool: string }[]
+  message: string
+} & ({ mode: 'form'; schema: Record<string, unknown> } | { mode: 'url'; url: string })
+
+/** The person's answer: accepted with the content the form asked for, declined, or dismissed. */
+export type McpAnswer =
+  | { action: 'accept'; content?: Record<string, string | number | boolean | string[]> }
+  | { action: 'decline' }
+  | { action: 'cancel' }
+
 export type McpOptions = {
   /** The identity announced to the servers. */
   clientInfo?: { name: string; version: string }
+  /**
+   * Brings a server's question to the person and returns the answer; the tool call waits for it.
+   * Without it, the servers are told that this client cannot ask the person anything.
+   */
+  elicit?: (question: McpQuestion) => Promise<McpAnswer>
 }
 
 /** The tools of every server, and a way to close the connections. */
@@ -145,6 +170,8 @@ class Connection {
   #connecting: Promise<Client> | null = null
   #tools: McpTool[] = []
   #closed = false
+  /** The calls running on this server, which a question it asks may belong to. */
+  readonly #running = new Set<McpQuestion['calls'][number]>()
 
   constructor(server: McpServer, options: McpOptions) {
     this.server = server
@@ -172,6 +199,7 @@ class Connection {
         this.#options.clientInfo ?? { name: 'wic-agent-sdk', version: '0.0.0' },
         {
           versionNegotiation: { mode: 'auto' },
+          ...(this.#options.elicit ? { capabilities: { elicitation: { form: {}, url: {} } } } : {}),
           listChanged: {
             tools: {
               onChanged: (error, tools) => {
@@ -181,6 +209,22 @@ class Connection {
           },
         },
       )
+      const elicit = this.#options.elicit
+      if (elicit) {
+        client.setRequestHandler('elicitation/create', async (request) => {
+          const { params } = request
+          const base = {
+            server: this.server.name,
+            calls: [...this.#running],
+            message: params.message,
+          }
+          return elicit(
+            params.mode === 'url'
+              ? { ...base, mode: 'url', url: params.url }
+              : { ...base, mode: 'form', schema: params.requestedSchema },
+          )
+        })
+      }
       // The MCP client offers no addEventListener.
       // oxlint-disable-next-line unicorn/prefer-add-event-listener
       client.onclose = () => {
@@ -210,10 +254,13 @@ class Connection {
     if (!this.#closed && !this.#client) await this.client().catch(() => undefined)
   }
 
-  async call(name: string, input: unknown, signal: AbortSignal): Promise<ToolRun> {
+  async call(request: ToolRequest, name: string, signal: AbortSignal): Promise<ToolRun> {
     // A connection dropped between two calls reopens here. A drop during the call is not retried,
     // because the call may already have acted.
     const client = await this.client()
+    const input = request.input
+    const running = { conversationId: request.conversationId, callId: request.callId, tool: name }
+    this.#running.add(running)
     let result
     try {
       result = await client.callTool(
@@ -224,6 +271,8 @@ class Connection {
       throw new Error(`the MCP call ${this.server.name}/${name} broke off: ${messageOf(error)}`, {
         cause: error,
       })
+    } finally {
+      this.#running.delete(running)
     }
     const output = await toParts(result)
     return { type: 'done', output, ...(result.isError ? { isError: true } : {}) }
@@ -278,7 +327,7 @@ export async function connectMcp(
         try: (signal) => {
           const found = tools().find((t) => t.spec.name === request.tool)
           if (!found) throw new Error(`no MCP tool is named ${request.tool}`)
-          return found.connection.call(found.tool, request.input, signal)
+          return found.connection.call(request, found.tool, signal)
         },
         catch: (error) => new ToolFailed({ message: messageOf(error) }),
       }),
