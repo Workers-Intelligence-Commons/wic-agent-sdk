@@ -3,18 +3,16 @@
 
 export type { AcpAgentOptions } from './agent.ts'
 export { acpAgent, capabilitiesOf, EDITOR_DECIDER } from './agent.ts'
-export type { EditorCall, EditorCapabilities } from './editor-tools.ts'
+export type {
+  EditorCall,
+  EditorCapabilities,
+  EditorOperation,
+  EditorRoutes,
+} from './editor-tools.ts'
 export {
-  editorTools,
-  editorToolSpecs,
-  isEditorTool,
+  editorOffers,
+  editorToolsPort,
   NO_EDITOR_CAPABILITIES,
-  READ_TEXT_FILE_TOOL,
   readEditorCall,
-  readTextFileSpec,
-  RUN_COMMAND_TOOL,
-  runCommandSpec,
-  WRITE_TEXT_FILE_TOOL,
-  writeTextFileSpec,
 } from './editor-tools.ts'
 export { toParts } from './updates.ts'

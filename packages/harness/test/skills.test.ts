@@ -16,6 +16,7 @@ import {
   SkillReadFailed,
   skillsKit,
 } from '@workers-intelligence-commons/harness/skills'
+import { runSuite, toolsConformance } from '@workers-intelligence-commons/testing'
 
 const files: Record<string, string> = {
   'skills/pdf-forms/SKILL.md': [
@@ -134,7 +135,9 @@ describe('skillsKit', () => {
         },
       },
       tools: toolsFromPromise({ list: () => [], run: async () => ({ type: 'done', output: [] }) }),
-      permissions: permissionsFromPromise({ check: () => ({ answer: 'allow' }) }),
+      permissions: permissionsFromPromise({
+        check: () => ({ answer: 'allow', decidedBy: 'test' }),
+      }),
       journal,
     })
     const input = { type: 'message' as const, parts: [], at: '2026-01-01T00:00:00.000Z' }
@@ -145,3 +148,14 @@ describe('skillsKit', () => {
     expect(result).toMatchObject({ output: [{ text: expect.stringContaining('# Forms') }] })
   })
 })
+
+runSuite(
+  toolsConformance('skillsKit', () => ({
+    tools: skillsKit(
+      [{ name: 'pdf-forms', description: 'Fills in PDF forms.', location: 'skills/pdf-forms' }],
+      read,
+    ).tools,
+    call: { tool: 'load_skill', input: { name: 'pdf-forms' } },
+  })),
+  { describe, test },
+)

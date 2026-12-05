@@ -3,7 +3,7 @@
 
 import { Context, Data, Effect } from 'effect'
 
-import type { Input } from '@workers-intelligence-commons/harness'
+import type { CallMode, Input } from '@workers-intelligence-commons/harness'
 
 /** The application could not do what lineage asked, for example because a conversation is unknown. */
 export class LineageFailed extends Data.TaggedError('LineageFailed')<{ message: string }> {}
@@ -21,6 +21,12 @@ export type CreateRequest = {
   name: string
   at: string
 }
+
+/**
+ * A question or a task one conversation gave another, still waiting for its answer. `callId` is the
+ * asker's `ask` or `create_child` call, which the answer settles.
+ */
+export type Question = { asker: string; callId: string; addressee: string; mode: CallMode }
 
 export type LineagePort = {
   /**
@@ -48,6 +54,20 @@ export type LineagePort = {
    * nothing changes.
    */
   readonly spend: (tree: string) => Effect.Effect<boolean, LineageFailure>
+  /** Keeps a question until it is closed. */
+  readonly openQuestion: (question: Question) => Effect.Effect<void, LineageFailure>
+  /**
+   * Removes the asker's question with this call identifier and returns it, atomically, so that it
+   * is answered once: `null` when no such question is open.
+   */
+  readonly closeQuestion: (
+    asker: string,
+    callId: string,
+  ) => Effect.Effect<Question | null, LineageFailure>
+  /** The open questions the conversation asked or was asked. */
+  readonly questionsOf: (
+    conversationId: string,
+  ) => Effect.Effect<readonly Question[], LineageFailure>
 }
 
 export class Lineage extends Context.Service<Lineage, LineagePort>()('wic/lineage/Lineage') {}
@@ -93,5 +113,8 @@ export function lineageFromPromise(adapter: PromiseLineage): LineagePort {
     stop: wrap(adapter.stop),
     budgetLeft: wrap(adapter.budgetLeft),
     spend: wrap(adapter.spend),
+    openQuestion: wrap(adapter.openQuestion),
+    closeQuestion: wrap(adapter.closeQuestion),
+    questionsOf: wrap(adapter.questionsOf),
   }
 }

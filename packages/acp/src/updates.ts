@@ -3,31 +3,21 @@
 
 import type * as acp from '@agentclientprotocol/sdk'
 import {
-  CALL_TOOL,
   type HarnessEvent,
   type Item,
   type ItemOf,
   type Part,
+  reachedTool,
   SAY_TOOL,
   type ToolMode,
 } from '@workers-intelligence-commons/harness'
 
-import { READ_TEXT_FILE_TOOL, RUN_COMMAND_TOOL, WRITE_TEXT_FILE_TOOL } from './editor-tools.ts'
+import type { EditorOperation, EditorRoutes } from './editor-tools.ts'
 
-/** The tool a call reaches and the input it passes: through `call_tool`, the tool it names. */
-export function reachedTool(
-  call: { tool: string; input: unknown },
-  toolMode: ToolMode,
-): { tool: string; input: unknown } {
-  if (toolMode !== 'open' || call.tool !== CALL_TOOL.name) return call
-  const input = (call.input ?? {}) as { name?: unknown; input?: unknown }
-  return { tool: typeof input.name === 'string' ? input.name : '', input: input.input ?? {} }
-}
-
-export function toolKind(tool: string): acp.ToolKind {
-  if (tool === READ_TEXT_FILE_TOOL) return 'read'
-  if (tool === WRITE_TEXT_FILE_TOOL) return 'edit'
-  if (tool === RUN_COMMAND_TOOL) return 'execute'
+export function toolKind(operation: EditorOperation | undefined): acp.ToolKind {
+  if (operation === 'read_text_file') return 'read'
+  if (operation === 'write_text_file') return 'edit'
+  if (operation === 'run_command') return 'execute'
   return 'other'
 }
 
@@ -72,7 +62,7 @@ export function toParts(blocks: readonly acp.ContentBlock[]): Part[] {
  * shapes the display: whether free text is private, the tool mode, which calls are `say`, and
  * whether the current response already streamed its text.
  */
-export function presenter() {
+export function presenter(routes: EditorRoutes = {}) {
   let privateText = false
   let toolMode: ToolMode = 'fixed'
   const sayCalls = new Set<string>()
@@ -138,7 +128,7 @@ export function presenter() {
         sessionUpdate: 'tool_call',
         toolCallId: entry.callId,
         title: toolTitle(reached.tool, reached.input),
-        kind: toolKind(reached.tool),
+        kind: toolKind(routes[reached.tool]),
         status: 'pending',
         rawInput: reached.input,
       },

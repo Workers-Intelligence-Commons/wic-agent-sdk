@@ -13,29 +13,38 @@ import {
   next,
   record,
 } from './decide.ts'
-import { type ModelFailure, type SendFailure, type ToolFailure, UnknownCall } from './failures.ts'
-import { deterministicUuid } from './ids.ts'
 import {
-  type FreeText,
-  type Item,
-  type Part,
-  REASONING_LEVELS,
-  type ReasoningLevel,
-  type ToolMode,
-  type Trust,
-} from './journal.ts'
+  InvalidInput,
+  type ModelFailure,
+  type SendFailure,
+  type ToolFailure,
+  UnknownCall,
+} from './failures.ts'
+import { closestReasoning, compactionThreshold } from './fit.ts'
+import { deterministicUuid } from './ids.ts'
+import type { FreeText, Item, Part, ToolMode, Trust } from './journal.ts'
 import { Journal, Model, type ModelRequest, Permissions, type ToolRun, Tools } from './ports.ts'
 import { type CallState, extend, replay, type State } from './state.ts'
-import { CALL_TOOL, presentTool, SEARCH_TOOL, type ToolSpec } from './tools.ts'
-import type { ViewEntry } from './view.ts'
+import {
+  CALL_TOOL,
+  reachedTool,
+  SEARCH_TOOL,
+  searchResult,
+  type ToolSpec,
+  withoutBackground,
+} from './tools.ts'
+import { SUMMARY_PROMPT, type ViewEntry } from './view.ts'
 
-/** What the application sets once, for every conversation the harness serves. */
+/**
+ * What the application sets once, for every conversation the harness serves. The instructions and
+ * the two modes are written into a conversation's journal when it opens, and kept from then on.
+ */
 export type HarnessConfig = {
   instructions?: string
   limits?: Limits
-  /** Chosen when a conversation opens, then kept in its journal. Default `direct`. */
+  /** Default `direct`; the input that opens a conversation may choose otherwise. */
   freeText?: FreeText
-  /** Chosen when a conversation opens, then kept in its journal. Default `fixed`. */
+  /** Default `fixed`; the input that opens a conversation may choose otherwise. */
   toolMode?: ToolMode
 }
 
@@ -51,71 +60,11 @@ export type HarnessEvent =
 
 type Services = Model | Tools | Permissions | Journal
 
-/**
- * Characters per token, low on purpose: the harness estimates sizes in characters, and an
- * estimate that runs short would let a request exceed the model's context.
- */
-const CHARS_PER_TOKEN = 3
-/** Share of the context kept for the response. */
-const RESPONSE_SHARE = 0.25
-
-/**
- * Size of the view, in characters, beyond which the past is summarized: what the model's context
- * leaves once the instructions, the tool list and the room for the response are taken.
- */
-export function compactionThreshold(
-  contextSize: number,
-  prefixChars: number,
-  configured: number | undefined,
-): number {
-  const fromModel = Math.max(
-    0,
-    Math.floor(contextSize * CHARS_PER_TOKEN * (1 - RESPONSE_SHARE)) - prefixChars,
-  )
-  return configured === undefined ? fromModel : Math.min(configured, fromModel)
-}
-
-const rank = (level: ReasoningLevel) => REASONING_LEVELS.indexOf(level)
-
-/** The supported level closest to the chosen one, the lower one on a tie. */
-export function closestReasoning(
-  chosen: ReasoningLevel | undefined,
-  supported: readonly ReasoningLevel[],
-): ReasoningLevel | undefined {
-  if (chosen === undefined || supported.includes(chosen)) return chosen
-  const distance = (level: ReasoningLevel) => Math.abs(rank(level) - rank(chosen))
-  return supported.toSorted((a, b) => distance(a) - distance(b) || rank(a) - rank(b))[0]
-}
-
-const SUMMARY_PROMPT =
-  'Summarize the conversation so far for your own later use: what was asked, what was done, what was found, and what is still open. Keep names, numbers and decisions exactly.'
-
 const textParts = (t: string): Part[] => [{ type: 'text', text: t }]
-
-/** Tools whose name or description holds the most words of the query, best first. */
-export function searchTools(specs: readonly ToolSpec[], query: string): ToolSpec[] {
-  const words = query.toLowerCase().split(/\W+/u).filter(Boolean)
-  return specs
-    .map((spec) => {
-      const haystack = `${spec.name} ${spec.description}`.toLowerCase()
-      return { spec, score: words.filter((w) => haystack.includes(w)).length }
-    })
-    .filter((s) => s.score > 0)
-    .toSorted((a, b) => b.score - a.score || (a.spec.name < b.spec.name ? -1 : 1))
-    .map((s) => s.spec)
-}
 
 function triggerTrust(state: State): Trust {
   const trigger = state.items.find((i) => i.id === state.triggerId)
   return trigger?.kind === 'context' || trigger?.kind === 'agent_message' ? trigger.trust : 'owner'
-}
-
-/** The tool a call reaches and its input: in the open mode, `call_tool` names them. */
-function target(call: CallState, toolMode: ToolMode): { tool: string; input: unknown } {
-  if (toolMode !== 'open' || call.tool !== CALL_TOOL.name)
-    return { tool: call.tool, input: call.input }
-  const input = (call.input ?? {}) as { name?: unknown; input?: unknown }
-  return { tool: typeof input.name === 'string' ? input.name : '', input: input.input ?? {} }
 }
 
 const failureText = (failure: ModelFailure | ToolFailure) =>
@@ -137,7 +86,6 @@ export const run = (
     const tools = yield* Tools
     const permissions = yield* Permissions
     const limits = config.limits ?? {}
-    const instructions = config.instructions ?? ''
 
     let state = replay(yield* journal.read(conversationId))
 
@@ -154,14 +102,20 @@ export const run = (
       input,
       {
         conversationId,
-        freeText: config.freeText ?? 'direct',
-        toolMode: config.toolMode ?? 'fixed',
+        freeText: input.opening?.freeText ?? config.freeText ?? 'direct',
+        toolMode: input.opening?.toolMode ?? config.toolMode ?? 'fixed',
+        instructions: config.instructions ?? '',
         tools: state.opened ? [] : yield* tools.list(conversationId),
       },
       limits,
     )
     if ('failure' in accepted) {
-      return yield* Effect.fail(new UnknownCall({ callId: accepted.failure.callId }))
+      const failure = accepted.failure
+      return yield* Effect.fail(
+        failure._tag === 'UnknownCall'
+          ? new UnknownCall({ callId: failure.callId })
+          : new InvalidInput({ message: failure.message }),
+      )
     }
     yield* write(accepted.items)
 
@@ -181,14 +135,36 @@ export const run = (
       )
     }
 
+    /**
+     * The tool a call reaches, its declaration and the input it receives. In the fixed mode the
+     * declaration is the one written when the conversation opened; in the open mode the tools are
+     * listed again, since they can be added at any time.
+     */
+    const resolve = (call: CallState, toolMode: ToolMode, opened: State['opened']) =>
+      Effect.gen(function* () {
+        const reached = reachedTool(call, toolMode)
+        const specs: readonly ToolSpec[] =
+          toolMode === 'open' ? yield* tools.list(conversationId) : (opened?.specs ?? [])
+        const spec = specs.find((t) => t.name === reached.tool)
+        const passed = spec ? withoutBackground(reached.input, spec.modes) : reached.input
+        return { tool: reached.tool, input: passed, spec, specs }
+      })
+
     const at = input.at
     while (true) {
       const opened = state.opened
+      const instructions = opened?.instructions ?? ''
+      const toolMode = opened?.toolMode ?? 'fixed'
       const prefixChars = instructions.length + JSON.stringify(opened?.tools ?? []).length
+      const compactAbove = compactionThreshold(model.contextSize, prefixChars, limits.compactAbove)
+      // With no limit set, one result may take at most half of what the view may hold, so that a
+      // single large result cannot leave a turn too big to send.
       const step = next(state, at, {
         ...limits,
-        compactAbove: compactionThreshold(model.contextSize, prefixChars, limits.compactAbove),
+        compactAbove,
+        resultChars: limits.resultChars ?? Math.max(1, Math.floor(compactAbove / 2)),
       })
+      const before = state.lastId
       switch (step.type) {
         case 'finish':
           yield* emit({ type: 'final', final: step.final })
@@ -197,17 +173,15 @@ export const run = (
           yield* write(step.items)
           break
         case 'check_permission': {
-          const toolMode = opened?.toolMode ?? 'fixed'
-          const reached = target(step.call, toolMode)
-          const spec = (yield* tools.list(conversationId)).find((t) => t.name === reached.tool)
+          const target = yield* resolve(step.call, toolMode, opened)
           const answer = yield* permissions.check({
             conversationId,
             callId: step.call.callId,
-            tool: reached.tool,
-            input: reached.input,
+            tool: target.tool,
+            input: target.input,
             mode: step.call.mode,
-            annotations: spec?.annotations ?? {},
-            meta: spec?.meta ?? {},
+            annotations: target.spec?.annotations ?? {},
+            meta: target.spec?.meta ?? {},
             trust: triggerTrust(state),
             at,
           })
@@ -218,27 +192,24 @@ export const run = (
         }
         case 'run_tool': {
           const call = step.call
-          const toolMode = opened?.toolMode ?? 'fixed'
           const outcome: ToolRun | ToolFailure = yield* Effect.gen(function* () {
-            const specs = yield* tools.list(conversationId)
+            const target = yield* resolve(call, toolMode, opened)
             if (toolMode === 'open' && call.tool === SEARCH_TOOL.name) {
-              const query = String((call.input as { query?: unknown } | null)?.query ?? '')
-              const found = searchTools(specs, query).map(presentTool)
-              const text = found.length > 0 ? JSON.stringify(found) : 'No tool matches.'
-              return { type: 'done', output: textParts(text) } satisfies ToolRun
+              const query = (call.input as { query?: unknown } | null)?.query
+              return { type: 'done', output: textParts(searchResult(target.specs, query)) } as const
             }
-            const reached = target(call, toolMode)
-            if (!specs.some((t) => t.name === reached.tool)) {
+            if (toolMode === 'open' && !target.spec) {
               return {
                 type: 'done',
-                output: textParts(`There is no tool named ${reached.tool}.`),
+                output: textParts(`There is no tool named ${target.tool}.`),
                 isError: true,
-              } satisfies ToolRun
+              } as const
             }
             return yield* tools.run({
               conversationId,
               callId: call.callId,
-              ...reached,
+              tool: target.tool,
+              input: target.input,
               mode: call.mode,
               at,
             })
@@ -281,19 +252,28 @@ export const run = (
             conversationId,
             instructions,
             tools: opened?.tools ?? [],
-            toolSearch: opened?.toolMode === 'open',
+            toolSearch: toolMode === 'open',
             view: [...step.view, summaryRequest],
           })
-          if ('failure' in answer) {
-            yield* write(record(state, { type: 'model_failed', error: answer.failure, at }))
-          } else {
-            const summary = answer.parts
-              .flatMap((p) => (p.type === 'text' ? [p.text] : []))
-              .join('')
-            yield* write(
-              record(state, { type: 'summary', from: step.from, to: step.to, summary, at }),
-            )
-          }
+          const summary =
+            'failure' in answer
+              ? ''
+              : answer.parts.flatMap((p) => (p.type === 'text' ? [p.text] : [])).join('')
+          // An empty summary would replace the whole range with nothing in every later request.
+          const failure =
+            'failure' in answer
+              ? answer.failure
+              : summary.trim() === ''
+                ? 'the summary of the past came back without text'
+                : undefined
+          yield* write(
+            record(
+              state,
+              failure !== undefined
+                ? { type: 'model_failed', error: failure, at }
+                : { type: 'summary', from: step.from, to: step.to, summary, at },
+            ),
+          )
           break
         }
         case 'call_model': {
@@ -302,20 +282,33 @@ export const run = (
             conversationId,
             instructions,
             tools: step.tools,
-            toolSearch: opened?.toolMode === 'open',
+            toolSearch: toolMode === 'open',
             view: step.view,
             ...(reasoning ? { reasoning } : {}),
           })
+          if ('failure' in answer) {
+            yield* write(record(state, { type: 'model_failed', error: answer.failure, at }))
+            break
+          }
+          const asksCallTool = answer.parts.some(
+            (p) => p.type === 'tool_call' && p.tool === CALL_TOOL.name,
+          )
+          const specs =
+            toolMode === 'open' && asksCallTool ? yield* tools.list(conversationId) : undefined
           yield* write(
-            record(
-              state,
-              'failure' in answer
-                ? { type: 'model_failed', error: answer.failure, at }
-                : { type: 'model_response', parts: answer.parts, at },
-            ),
+            record(state, {
+              type: 'model_response',
+              parts: answer.parts,
+              ...(specs ? { specs } : {}),
+              at,
+            }),
           )
           break
         }
+      }
+      // Every step but `finish` writes; one that writes nothing would be asked for again forever.
+      if (state.lastId === before) {
+        return yield* Effect.die(new Error(`the ${step.type} step wrote nothing`))
       }
     }
   })
@@ -326,15 +319,18 @@ export const send = (
   conversationId: string,
   input: Input,
 ): Stream.Stream<HarnessEvent, SendFailure, Services> =>
-  Stream.callback<HarnessEvent, SendFailure, Services>((queue) =>
-    run(config, conversationId, input, (event) =>
-      Queue.offer(queue, event).pipe(Effect.asVoid),
-    ).pipe(
-      Effect.matchEffect({
-        onSuccess: () => Queue.end(queue),
-        onFailure: (failure) => Queue.fail(queue, failure),
-      }),
-    ),
+  Stream.callback<HarnessEvent, SendFailure, Services>(
+    (queue) =>
+      run(config, conversationId, input, (event) =>
+        Queue.offer(queue, event).pipe(Effect.asVoid),
+      ).pipe(
+        Effect.matchEffect({
+          onSuccess: () => Queue.end(queue),
+          onFailure: (failure) => Queue.fail(queue, failure),
+        }),
+      ),
+    // The work waits for the consumer at each event, so leaving the stream stops it there.
+    { bufferSize: 1, strategy: 'suspend' },
   )
 
 /** The state of a conversation, rebuilt from its journal without calling the model or a tool. */

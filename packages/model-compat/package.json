@@ -9,5 +9,8 @@
   "dependencies": {
     "@workers-intelligence-commons/harness": "workspace:*",
     "effect": "4.2.0"
+  },
+  "devDependencies": {
+    "@workers-intelligence-commons/testing": "workspace:*"
   }
 }

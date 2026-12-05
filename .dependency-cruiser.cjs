@@ -41,6 +41,14 @@ module.exports = {
       to: { path: nodeEntry },
     },
     {
+      name: 'effect-root-only',
+      comment:
+        'Effect marks some of its sub-modules unstable, and those can break in a minor release; the SDK imports only the root module.',
+      severity: 'error',
+      from: { path: '^packages/[^/]+/src/' },
+      to: { path: '/effect/dist/', pathNot: '/effect/dist/index[.]js$' },
+    },
+    {
       name: 'no-cycle',
       severity: 'error',
       from: {},

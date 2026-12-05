@@ -21,14 +21,21 @@
         "@workers-intelligence-commons/question-tools": "workspace:*",
         "effect": "4.2.0",
       },
+      "devDependencies": {
+        "@workers-intelligence-commons/testing": "workspace:*",
+      },
     },
     "packages/harness": {
       "name": "@workers-intelligence-commons/harness",
       "version": "0.0.0",
       "dependencies": {
+        "@cfworker/json-schema": "4.1.8",
         "@modelcontextprotocol/client": "2.4.0",
         "effect": "4.2.0",
         "yaml": "2.9.1",
+      },
+      "devDependencies": {
+        "@workers-intelligence-commons/testing": "workspace:*",
       },
     },
     "packages/lineage": {
@@ -39,6 +46,9 @@
         "@workers-intelligence-commons/question-tools": "workspace:*",
         "effect": "4.2.0",
       },
+      "devDependencies": {
+        "@workers-intelligence-commons/testing": "workspace:*",
+      },
     },
     "packages/model-compat": {
       "name": "@workers-intelligence-commons/model-compat",
@@ -46,6 +56,9 @@
       "dependencies": {
         "@workers-intelligence-commons/harness": "workspace:*",
         "effect": "4.2.0",
+      },
+      "devDependencies": {
+        "@workers-intelligence-commons/testing": "workspace:*",
       },
     },
     "packages/model-pi": {
@@ -63,6 +76,9 @@
       "dependencies": {
         "@workers-intelligence-commons/harness": "workspace:*",
         "effect": "4.2.0",
+      },
+      "devDependencies": {
+        "@workers-intelligence-commons/testing": "workspace:*",
       },
     },
     "packages/testing": {
@@ -118,6 +134,8 @@
     "@aws/lambda-invoke-store": ["@aws/lambda-invoke-store@0.3.0", "", {}, "sha512-sl4Bm6yiMNYrZKkqqDFWN0UfnWhlS8ivKxrYl+6t0gCLrqr8y3B2IqZZbFRkfaVVp7C/baApyh71P+LeE1A2sQ=="],
 
     "@babel/runtime": ["@babel/runtime@7.29.17", "", {}, "sha512-CvlZdpED5dsu21yK0DfpXksJWt1zeW09lY49hp7P9cA5Qedx/QkwEs1PfluSJjijH9i94oT9LmtgGWlPY8ISzw=="],
+
+    "@cfworker/json-schema": ["@cfworker/json-schema@4.1.8", "", {}, "sha512-VwbbNDbsYFimYnp9xSdm37HwWj8EAomlWWdPB37wzxUF6CREMB5jXvJB2+/EwLiOVmbyotefzWekLWCwVhMM8Q=="],
 
     "@earendil-works/pi-ai": ["@earendil-works/pi-ai@1.4.0", "", { "dependencies": { "@anthropic-ai/sdk": "0.129.0", "@aws-sdk/client-bedrock-runtime": "3.1127.0", "@earendil-works/pi-telemetry": "1.4.0", "@google/genai": "2.21.0", "@smithy/node-http-handler": "4.12.1", "http-proxy-agent": "9.1.0", "https-proxy-agent": "9.1.0", "openai": "7.19.0", "partial-json": "0.1.7", "typebox": "1.3.27" }, "bin": { "pi-ai": "dist/cli.js" } }, "sha512-hQM/C4+1w8rHYACzDDf+0vQMnEnpzIop1tptIERVgR3ZeT/hHSzBNG8PaWPgxWQjqSeKCyBZSyp8uTT6eKK1pQ=="],
 

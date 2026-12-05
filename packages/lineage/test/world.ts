@@ -20,6 +20,7 @@ import {
   LINEAGE_META,
   type LineagePort,
   lineagePermissions,
+  type Question,
   lineageTools,
 } from '@workers-intelligence-commons/lineage'
 
@@ -38,6 +39,7 @@ export function memoryTree(budget: number) {
   const stopped: string[] = []
   const created: string[] = []
   const queue: { conversationId: string; input: Input }[] = []
+  let questions: Question[] = []
   const port: LineagePort = {
     create: ({ id, parent }) =>
       Effect.sync(() => {
@@ -58,9 +60,19 @@ export function memoryTree(budget: number) {
         left.set(tree, now - 1)
         return true
       }),
+    openQuestion: (question) => Effect.sync(() => void questions.push(question)),
+    closeQuestion: (asker, callId) =>
+      Effect.sync(() => {
+        const found = questions.find((q) => q.asker === asker && q.callId === callId)
+        questions = questions.filter((q) => q !== found)
+        return found ?? null
+      }),
+    questionsOf: (id) =>
+      Effect.sync(() => questions.filter((q) => q.asker === id || q.addressee === id)),
   }
   return {
     port,
+    questions: () => questions,
     stopped,
     created,
     queue,

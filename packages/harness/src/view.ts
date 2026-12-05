@@ -2,6 +2,7 @@
 // never deletes from the journal.
 
 import type { Item, ItemOf } from './journal.ts'
+import { isModelOutput } from './state.ts'
 
 export type Summary = { kind: 'summary'; text: string }
 
@@ -49,7 +50,7 @@ export function modelItems(items: readonly Item[]): ModelItem[] {
   let inResponse = false
   for (const item of items) {
     // One response is the run of model items it was written as.
-    const isOutput = item.kind === 'text' || item.kind === 'reasoning' || item.kind === 'tool_call'
+    const isOutput = isModelOutput(item)
     if (inResponse && !isOutput) {
       out.push(...pending)
       pending = []
@@ -109,11 +110,29 @@ const opensTurn = (i: ViewEntry) =>
   i.kind === 'agent_message' ||
   i.kind === 'tool_outcome'
 
+/** Asks the model for the summary that replaces a range; it follows the range in the request. */
+export const SUMMARY_PROMPT =
+  'Summarize the conversation so far for your own later use: what was asked, what was done, what was found, and what is still open. Keep names, numbers and decisions exactly. Answer with the summary as text only, and call no tool.'
+
+/** Moves `end` back so that no call before it has its result at or after it. */
+function keepCallsWithResults(entries: readonly ModelItem[], end: number): number {
+  let kept = end
+  for (let i = 0; i < kept; i++) {
+    const entry = entries[i]
+    if (entry?.kind !== 'tool_call') continue
+    const result = entries.findIndex((r) => r.kind === 'tool_result' && r.callId === entry.callId)
+    if (result >= kept) kept = i
+  }
+  return kept
+}
+
 /**
  * Range to summarize when the view exceeds `maxChars`: from the first item after the last summary
- * up to the item before the last input that opened a turn. The range ends before any call whose
- * result lies beyond it, so no call is split from its result. Undefined when nothing can be
- * summarized.
+ * up to the item before the last input that opened a turn, cut shorter when the summary request,
+ * which carries the range, the last summary and the prompt, would itself exceed `maxChars`. A
+ * view still too large after one summary gets another on the next step. The range ends before any
+ * call whose result lies beyond it, so no call is split from its result. Undefined when nothing
+ * can be summarized.
  */
 export function compactionRange(
   items: readonly Item[],
@@ -122,13 +141,17 @@ export function compactionRange(
   if (maxChars === undefined) return undefined
   const view = modelView(items)
   if (viewSize(view) <= maxChars) return undefined
+  const summary = view.filter((i) => i.kind === 'summary')
   const entries = view.filter((i): i is ModelItem => i.kind !== 'summary')
-  let end = entries.findLastIndex(opensTurn)
+  let end = keepCallsWithResults(entries, entries.findLastIndex(opensTurn))
+  let size = viewSize(summary) + SUMMARY_PROMPT.length
   for (let i = 0; i < end; i++) {
-    const entry = entries[i]
-    if (entry?.kind !== 'tool_call') continue
-    const result = entries.findIndex((r) => r.kind === 'tool_result' && r.callId === entry.callId)
-    if (result >= end) end = i
+    size += viewSize([entries[i] as ModelItem])
+    // The first entry is always taken: a range that cannot shrink further is better than none.
+    if (size > maxChars && i > 0) {
+      end = keepCallsWithResults(entries, i)
+      break
+    }
   }
   const from = entries[0]
   const to = entries[end - 1]

@@ -15,11 +15,63 @@ import {
   modelFromPromise,
   type PermissionAnswer,
   permissionsFromPromise,
+  type ToolSpec,
   type ToolsPort,
 } from '@workers-intelligence-commons/harness'
 import { askUserTools } from '@workers-intelligence-commons/question-tools'
+import { runSuite, toolsConformance } from '@workers-intelligence-commons/testing'
 
-import { acpAgent, type EditorCapabilities, editorTools } from '../src/index.ts'
+import {
+  acpAgent,
+  type EditorCapabilities,
+  editorOffers,
+  type EditorRoutes,
+  editorToolsPort,
+} from '../src/index.ts'
+
+// The application's own tools that the editor carries out: the SDK declares none.
+const routes: EditorRoutes = {
+  read_text_file: 'read_text_file',
+  write_text_file: 'write_text_file',
+  run_command: 'run_command',
+}
+const routedSpecs: ToolSpec[] = [
+  {
+    name: 'read_text_file',
+    description: 'Read a text file.',
+    inputSchema: {
+      type: 'object',
+      properties: { path: { type: 'string' } },
+      required: ['path'],
+    },
+    modes: ['awaited'],
+  },
+  {
+    name: 'write_text_file',
+    description: 'Write a text file.',
+    inputSchema: {
+      type: 'object',
+      properties: { path: { type: 'string' }, content: { type: 'string' } },
+      required: ['path', 'content'],
+    },
+    modes: ['awaited'],
+  },
+  {
+    name: 'run_command',
+    description: 'Run a command.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        command: { type: 'string' },
+        args: { type: 'array', items: { type: 'string' } },
+      },
+      required: ['command'],
+    },
+    modes: ['awaited'],
+  },
+]
+const editorTools = (editor: EditorCapabilities) =>
+  editorToolsPort(routedSpecs.filter((spec) => editorOffers(editor, routes[spec.name]!)))
 
 type Script = (request: ModelRequest, n: number, signal: AbortSignal) => Promise<ModelEvent[]>
 
@@ -72,11 +124,13 @@ function setup(options: Setup) {
         }),
         tools: options.tools?.(editor) ?? combineTools(editorTools(editor), askUserTools),
         permissions: permissionsFromPromise({
-          check: (request) => options.permission?.(request.tool) ?? { answer: 'allow' },
+          check: (request) =>
+            options.permission?.(request.tool) ?? { answer: 'allow', decidedBy: 'test' },
         }),
         journal,
         ...(options.freeText ? { freeText: options.freeText } : {}),
       }),
+    editorRoutes: routes,
     now: () => new Date((clock += 1000)).toISOString(),
     newConversationId: () => 'c1',
   })
@@ -144,7 +198,7 @@ describe('a prompt', () => {
   })
 })
 
-describe('editor tools', () => {
+describe('tools routed to the editor', () => {
   test('a file is read through the editor and its content goes back to the model', async () => {
     const reads: acp.ReadTextFileRequest[] = []
     const s = setup({
@@ -209,7 +263,7 @@ describe('editor tools', () => {
     expect(s.items().at(-1)).toMatchObject({ kind: 'text', text: 'a b\n[exit code: 0]' })
   })
 
-  test('the editor offers only the tools its capabilities allow', async () => {
+  test('the application offers only the routed tools the editor can run', async () => {
     let offered: string[] = []
     const s = setup({
       capabilities: { fs: { readTextFile: true } },
@@ -348,3 +402,11 @@ describe('load', () => {
     await expect(loaded).rejects.toThrow()
   })
 })
+
+runSuite(
+  toolsConformance('editorToolsPort', () => ({
+    tools: editorToolsPort(routedSpecs),
+    call: { tool: 'read_text_file', input: { path: 'a.txt' } },
+  })),
+  { describe, test },
+)

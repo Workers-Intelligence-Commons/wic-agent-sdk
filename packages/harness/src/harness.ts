@@ -17,7 +17,7 @@ import {
   type SendFailure,
   ToolFailed,
 } from './failures.ts'
-import type { Item, PermissionAnswer } from './journal.ts'
+import type { Item, Meta, PermissionAnswer } from './journal.ts'
 import {
   Journal,
   type JournalPort,
@@ -53,8 +53,9 @@ export type SendFailed = { type: 'failed'; failure: SendFailure }
 
 export type Harness = {
   /**
-   * The events of one input, ending with `final` or `failed`; it never throws. Leaving the loop
-   * early stops the work, and nothing more is written.
+   * The events of one input, ending with `final` or `failed`; it never throws. The work waits for
+   * the loop at each event, so leaving the loop early stops it there: at most the items behind the
+   * event not yet read are written, and nothing after them.
    */
   send: (conversationId: string, input: Input) => AsyncIterable<HarnessEvent | SendFailed>
   /** The state rebuilt from the journal, or the journal's failure. */
@@ -83,8 +84,14 @@ export function createHarness(options: HarnessOptions): Harness {
     Context.add(Permissions, permissions),
     Context.add(Journal, journal),
   )
+  // Both entry points report a defect, in an adapter or in the harness, as `AdapterCrashed`.
   const effectSend = (conversationId: string, input: Input) =>
-    send(config, conversationId, input).pipe(Stream.provideContext(context))
+    send(config, conversationId, input).pipe(
+      Stream.provideContext(context),
+      Stream.catchCause((cause) =>
+        Cause.hasInterruptsOnly(cause) ? Stream.failCause(cause) : Stream.fail(failureOf(cause)),
+      ),
+    )
   const effectReplay = (conversationId: string) =>
     replayConversation(conversationId).pipe(Effect.provideContext(context))
   return {
@@ -210,6 +217,7 @@ export type PromiseJournal = {
     expectedLast: string | null,
     items: readonly Item[],
   ) => Promise<void>
+  setMeta: (conversationId: string, itemId: string, meta: Meta | undefined) => Promise<void>
 }
 
 export function journalFromPromise(adapter: PromiseJournal): JournalPort {
@@ -226,6 +234,12 @@ export function journalFromPromise(adapter: PromiseJournal): JournalPort {
       known,
       (_signal, conversationId: string, expectedLast: string | null, items: readonly Item[]) =>
         adapter.append(conversationId, expectedLast, items),
+    ),
+    setMeta: fromPromise(
+      'journal',
+      known,
+      (_signal, conversationId: string, itemId: string, meta: Meta | undefined) =>
+        adapter.setMeta(conversationId, itemId, meta),
     ),
   }
 }

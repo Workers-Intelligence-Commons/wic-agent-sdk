@@ -121,7 +121,7 @@ export function decidePermission(
     case 'deny':
       return { answer: 'deny', reason: answer.reason, decidedBy }
     case 'pending':
-      return { answer: 'pending' }
+      return { answer: 'pending', decidedBy }
   }
 }
 

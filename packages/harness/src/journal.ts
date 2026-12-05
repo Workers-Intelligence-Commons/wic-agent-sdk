@@ -39,6 +39,27 @@ export type CallMode = 'awaited' | 'background'
 
 export type JSONSchema = Record<string, unknown> | boolean
 
+/** Vocabulary of MCP tool annotations, read by the permissions port. */
+export type ToolAnnotations = {
+  title?: string
+  readOnlyHint?: boolean
+  destructiveHint?: boolean
+  idempotentHint?: boolean
+  openWorldHint?: boolean
+}
+
+/** A tool as the application declares it. */
+export type ToolSpec = {
+  name: string
+  description: string
+  inputSchema: JSONSchema
+  /** The ways the tool can be called; when both are listed, the model chooses at each call. */
+  modes: readonly [CallMode, ...CallMode[]]
+  annotations?: ToolAnnotations
+  /** Free data set by the application, such as where the tool comes from. */
+  meta?: Meta
+}
+
 /** A tool as the model sees it. */
 export type PresentedTool = {
   name: string
@@ -47,10 +68,14 @@ export type PresentedTool = {
   modes: readonly CallMode[]
 }
 
+/**
+ * `decidedBy` names where a decision came from, such as a rule or the person. A pending answer is
+ * not a decision yet; it may still name what made it pending.
+ */
 export type PermissionAnswer =
-  | { answer: 'allow'; decidedBy?: string }
-  | { answer: 'deny'; reason: string; decidedBy?: string }
-  | { answer: 'pending' }
+  | { answer: 'allow'; decidedBy: string }
+  | { answer: 'deny'; reason: string; decidedBy: string }
+  | { answer: 'pending'; decidedBy?: string }
 
 export type ItemBody =
   /** First item of every journal: the choices made when the conversation was created. */
@@ -59,7 +84,15 @@ export type ItemBody =
       conversationId: string
       freeText: FreeText
       toolMode: ToolMode
+      /** Sent at the start of every request, so they never change once the conversation opens. */
+      instructions: string
       tools: PresentedTool[]
+      /**
+       * In the fixed mode, the application's tools as declared when the conversation opened: their
+       * annotations and metadata go to the permissions port for the whole conversation. Empty in
+       * the open mode, where tools are listed again at each call.
+       */
+      specs: ToolSpec[]
     }
   | { kind: 'message'; parts: Part[]; reasoning?: ReasoningLevel }
   | { kind: 'context'; role: 'system' | 'user'; trust: Trust; parts: Part[] }

@@ -65,6 +65,7 @@ export function conversation(
     conversationId: 'c1',
     freeText: 'direct',
     toolMode: 'fixed',
+    instructions: '',
     tools: [echo, job, either],
     ...options,
   }
@@ -95,7 +96,7 @@ export function conversation(
         return { final: step.final, written }
       } else if (step.type === 'write') items = step.items
       else if (step.type === 'check_permission') {
-        const answer = world.permission?.(step.call) ?? { answer: 'allow' }
+        const answer = world.permission?.(step.call) ?? { answer: 'allow', decidedBy: 'test' }
         items = record(state, { type: 'permission', callId: step.call.callId, answer, at }, limits)
       } else if (step.type === 'run_tool') {
         runs.push(step.call.callId)

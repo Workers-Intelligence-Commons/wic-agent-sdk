@@ -14,6 +14,7 @@ import {
 export function fakePermissions(
   answer: PermissionAnswer | ((request: PermissionRequest) => PermissionAnswer) = {
     answer: 'allow',
+    decidedBy: 'test',
   },
 ): PermissionsPort & { requests: PermissionRequest[] } {
   const requests: PermissionRequest[] = []

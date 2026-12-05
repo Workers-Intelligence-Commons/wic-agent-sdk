@@ -68,6 +68,6 @@ describe('rules', () => {
       reason: 'no rule',
       decidedBy: 'rules',
     })
-    expect(decide([])).toEqual({ answer: 'pending' })
+    expect(decide([])).toEqual({ answer: 'pending', decidedBy: 'rules' })
   })
 })

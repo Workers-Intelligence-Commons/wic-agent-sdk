@@ -6,14 +6,25 @@ import type {
   FreeText,
   Item,
   ItemBody,
+  Meta,
   Part,
   PermissionAnswer,
+  PresentedTool,
   ReasoningLevel,
   ToolMode,
   Trust,
 } from './journal.ts'
-import { type CallState, findCall, openCalls, type State } from './state.ts'
-import { callMode, SAY_TOOL, presentedTools, type ToolSpec } from './tools.ts'
+import { type CallState, findCall, isOpen, openCalls, type State } from './state.ts'
+import {
+  CALL_TOOL,
+  callMode,
+  presentedTools,
+  reachedTool,
+  SAY_TOOL,
+  type ToolSpec,
+  withoutBackground,
+} from './tools.ts'
+import { inputErrors } from './validate.ts'
 import { compactionRange, modelView, type ViewEntry } from './view.ts'
 
 /** The closed list of what an application sends to a conversation. */
@@ -29,16 +40,27 @@ export type InputBody =
       decidedBy: string
     }
   | { type: 'interrupt' }
+  /** After a wake-up, a spent budget of model calls or a failed model call. */
   | { type: 'resume' }
+  /** At or after the time of a `deadline` final state, so the calls that waited too long fail. */
+  | { type: 'timeout' }
 
-/** Every input carries the current time, as an ISO 8601 date. */
-export type Input = InputBody & { at: string }
+/**
+ * Every input carries the current time, as an ISO 8601 date. `meta` is the application's, copied
+ * onto the items the input writes. `opening` is read only by the input that opens the conversation.
+ */
+export type Input = InputBody & {
+  at: string
+  meta?: Meta
+  opening?: { freeText?: FreeText; toolMode?: ToolMode }
+}
 
 /** Choices made when a conversation is created; the first input writes them into the journal. */
 export type Conversation = {
   conversationId: string
   freeText: FreeText
   toolMode: ToolMode
+  instructions: string
   tools: readonly ToolSpec[]
 }
 
@@ -53,7 +75,9 @@ export type Limits = {
   compactAbove?: number
 }
 
-export type InputFailure = { _tag: 'UnknownCall'; callId: string }
+export type InputFailure =
+  | { _tag: 'UnknownCall'; callId: string }
+  | { _tag: 'InvalidInput'; message: string }
 
 /** The items an input appends. An input already in the journal, or no longer relevant, appends none. */
 export type Accepted = { items: Item[] } | { failure: InputFailure }
@@ -66,7 +90,11 @@ export type AssistantPart =
 /** What the harness learns from the work it did itself during a call to `send`. */
 export type Report = (
   | { type: 'permission'; callId: string; answer: PermissionAnswer }
-  | { type: 'model_response'; parts: AssistantPart[] }
+  /**
+   * In the open mode, `specs` is the tool list read for this response: the modes and input schema
+   * of the tools `call_tool` reaches come from it.
+   */
+  | { type: 'model_response'; parts: AssistantPart[]; specs?: readonly ToolSpec[] }
   | { type: 'model_failed'; error: string }
   | { type: 'tool_done'; callId: string; output: Part[]; isError?: boolean }
   /** The tool will deliver its outcome later, as an input. */
@@ -78,8 +106,12 @@ export type Report = (
 export type FinalState =
   | { type: 'done' }
   | { type: 'waiting'; callIds: string[] }
+  /**
+   * The work is not finished: the budget of model calls is spent, or the model call failed. A
+   * `resume` input goes on.
+   */
   | { type: 'call_back' }
-  /** The application sends an input at `at` or later, so the waiting calls can fail. */
+  /** The application sends a `timeout` input at `at` or later, so the waiting calls fail. */
   | { type: 'deadline'; at: string; callIds: string[] }
 
 export type Next =
@@ -95,8 +127,8 @@ export type Next =
     }
   | { type: 'finish'; final: FinalState }
 
-/** Builds items chained after the last item of a state. */
-function writer(state: State, conversationId: string, at: string) {
+/** Builds items chained after the last item of a state. Identifiers never depend on `meta`. */
+function writer(state: State, conversationId: string, at: string, meta?: Meta) {
   const items: Item[] = []
   let previous = state.lastId
   return {
@@ -106,6 +138,7 @@ function writer(state: State, conversationId: string, at: string) {
         id: id ?? deterministicUuid(['wic/item/1', conversationId, previous, body]),
         at,
         ...body,
+        ...(meta ? { meta } : {}),
       } as Item
       items.push(item)
       previous = item.id
@@ -135,10 +168,6 @@ function truncate(output: Part[], limit: number | undefined): Part[] {
   }
   return out
 }
-
-/** The call still keeps something from the model: no result yet, or a background outcome. */
-const isOpen = (call: CallState) =>
-  call.result === 'none' || (call.result === 'receipt' && !call.outcome)
 
 /** Gives a call its result, or a background call its outcome, unless it has it already. */
 function close(w: ReturnType<typeof writer>, call: CallState, output: Part[], isError: boolean) {
@@ -186,16 +215,22 @@ export function accept(
   conversation: Conversation,
   limits: Limits = {},
 ): Accepted {
+  if (Number.isNaN(Date.parse(input.at))) {
+    return { failure: { _tag: 'InvalidInput', message: `"${input.at}" is not an ISO 8601 date.` } }
+  }
   const conversationId = state.opened?.conversationId ?? conversation.conversationId
-  const w = writer(state, conversationId, input.at)
+  const w = writer(state, conversationId, input.at, input.meta)
   const open = () => {
     if (state.opened) return
+    const { freeText, toolMode } = conversation
     w.add({
       kind: 'opened',
       conversationId,
-      freeText: conversation.freeText,
-      toolMode: conversation.toolMode,
-      tools: presentedTools(conversation.freeText, conversation.toolMode, conversation.tools),
+      freeText,
+      toolMode,
+      instructions: conversation.instructions,
+      tools: presentedTools(freeText, toolMode, conversation.tools),
+      specs: toolMode === 'fixed' ? [...conversation.tools] : [],
     })
   }
   const fromInput = (body: ItemBody) => {
@@ -255,8 +290,85 @@ export function accept(
         w.add({ kind: 'resumed' })
       }
       break
+    case 'timeout':
+      // The calls past their deadline fail in `next`, which compares them with this input's time.
+      break
   }
   return { items: w.items }
+}
+
+/**
+ * Why a call's input does not fit its tool, or undefined. In the open mode, the input `call_tool`
+ * passes is checked against the tool it reaches, when that tool is listed.
+ */
+function callInputErrors(
+  presented: PresentedTool,
+  part: { tool: string; input: unknown },
+  toolMode: ToolMode,
+  specs: readonly ToolSpec[],
+): string | undefined {
+  const outer = inputErrors(presented.inputSchema, part.input)
+  if (outer || toolMode !== 'open' || part.tool !== CALL_TOOL.name) return outer
+  const reached = reachedTool(part, toolMode)
+  const spec = specs.find((t) => t.name === reached.tool)
+  return spec
+    ? inputErrors(spec.inputSchema, withoutBackground(reached.input, spec.modes))
+    : undefined
+}
+
+/**
+ * The items of one model response. A call identifier that is empty or already in the conversation
+ * gets a new one derived from the conversation, because the harness tells calls apart by it and
+ * some providers reuse identifiers such as `call_0`. A call whose input does not fit its tool gets
+ * its error result right after the response.
+ */
+function responseItems(
+  w: ReturnType<typeof writer>,
+  state: State,
+  reported: readonly AssistantPart[],
+  specs: readonly ToolSpec[],
+) {
+  const opened = state.opened
+  const toolMode = opened?.toolMode ?? 'fixed'
+  const tools = opened?.tools ?? []
+  const taken = new Set(state.calls.map((c) => c.callId))
+  const rejected: { callId: string; error: string }[] = []
+  // A response with no part is still a response: writing it ends the model's turn.
+  const parts = reported.length > 0 ? reported : [{ type: 'text', text: '' } as const]
+  parts.forEach((part, index) => {
+    if (part.type === 'text') w.add({ kind: 'text', text: part.text })
+    else if (part.type === 'reasoning') {
+      w.add({
+        kind: 'reasoning',
+        ...(part.text !== undefined ? { text: part.text } : {}),
+        ...(part.opaque ? { opaque: part.opaque } : {}),
+      })
+    } else {
+      const callId =
+        part.callId !== '' && !taken.has(part.callId)
+          ? part.callId
+          : deterministicUuid(['wic/call/1', opened?.conversationId ?? '', state.lastId, index])
+      taken.add(callId)
+      const presented = tools.find((t) => t.name === part.tool)
+      const reached = reachedTool(part, toolMode)
+      const viaCallTool = toolMode === 'open' && part.tool === CALL_TOOL.name
+      const modes = viaCallTool
+        ? specs.find((t) => t.name === reached.tool)?.modes
+        : presented?.modes
+      w.add({
+        kind: 'tool_call',
+        callId,
+        tool: part.tool,
+        input: part.input,
+        mode: callMode(modes, viaCallTool ? [part.input, reached.input] : [part.input]),
+      })
+      const error = presented && callInputErrors(presented, part, toolMode, specs)
+      if (error) rejected.push({ callId, error })
+    }
+  })
+  for (const { callId, error } of rejected) {
+    w.add({ kind: 'tool_result', callId, output: text(error), isError: true })
+  }
 }
 
 /** The items that the result of the harness's own work appends. */
@@ -270,31 +382,9 @@ export function record(state: State, report: Report, limits: Limits = {}): Item[
       }
       break
     }
-    case 'model_response': {
-      const tools = state.opened?.tools ?? []
-      // A response with no part is still a response: writing it ends the model's turn.
-      const parts = report.parts.length > 0 ? report.parts : [{ type: 'text', text: '' } as const]
-      for (const part of parts) {
-        if (part.type === 'text') w.add({ kind: 'text', text: part.text })
-        else if (part.type === 'reasoning') {
-          w.add({
-            kind: 'reasoning',
-            ...(part.text !== undefined ? { text: part.text } : {}),
-            ...(part.opaque ? { opaque: part.opaque } : {}),
-          })
-        } else {
-          const tool = tools.find((t) => t.name === part.tool)
-          w.add({
-            kind: 'tool_call',
-            callId: part.callId,
-            tool: part.tool,
-            input: part.input,
-            mode: callMode(tool, part.input),
-          })
-        }
-      }
+    case 'model_response':
+      responseItems(w, state, report.parts, report.specs ?? [])
       break
-    }
     case 'model_failed':
       w.add({ kind: 'model_failed', error: report.error })
       break
@@ -404,5 +494,6 @@ export function next(state: State, at: string, limits: Limits = {}): Next {
   }
 
   if (openCalls(state).length > 0) return { type: 'finish', final: waitFor(state, limits) }
+  if (state.failed) return { type: 'finish', final: { type: 'call_back' } }
   return { type: 'finish', final: { type: 'done' } }
 }

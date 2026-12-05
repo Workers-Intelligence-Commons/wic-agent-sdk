@@ -1,4 +1,5 @@
 import { describe, expect, test } from 'bun:test'
+import { runSuite, toolsConformance } from '@workers-intelligence-commons/testing'
 import {
   type AssistantPart,
   createHarness,
@@ -141,7 +142,9 @@ describe('through the harness', () => {
         },
       }),
       tools: askUserTools,
-      permissions: permissionsFromPromise({ check: () => ({ answer: 'allow' }) }),
+      permissions: permissionsFromPromise({
+        check: () => ({ answer: 'allow', decidedBy: 'test' }),
+      }),
       journal: memoryJournal(),
     })
     const send = async (input: Input) => {
@@ -195,3 +198,11 @@ describe('through the harness', () => {
     })
   })
 })
+
+runSuite(
+  toolsConformance('askUserTools', () => ({
+    tools: askUserTools,
+    call: { tool: 'ask_user', input: { kind: 'confirm', question: 'Go on?' } },
+  })),
+  { describe, test },
+)

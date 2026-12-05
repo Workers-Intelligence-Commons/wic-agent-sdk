@@ -62,7 +62,9 @@ runSuite(
             check: () => Promise.reject(new PermissionsFailed({ message: 'unreachable' })),
           })
         : fakePermissions(
-            scenario === 'deny' ? { answer: 'deny', reason: 'Not now.' } : { answer: scenario },
+            scenario === 'deny'
+              ? { answer: 'deny', reason: 'Not now.', decidedBy: 'test' }
+              : { answer: scenario, decidedBy: 'test' },
           ),
     { scenarios: ['allow', 'deny', 'pending', 'failure'] },
   ),
@@ -100,6 +102,7 @@ function blindJournal(): JournalPort {
   const inner = memoryJournal()
   return {
     read: inner.read,
+    setMeta: inner.setMeta,
     append: (id, _expected, items) =>
       Effect.flatMap(inner.read(id), (current) =>
         inner.append(id, current.at(-1)?.id ?? null, items),
@@ -134,7 +137,7 @@ const mismatchedModel = (scenario: ModelScenario): ModelPort =>
     : scenarioModel(scenario)
 
 /** Denies with a blank reason. */
-const silentDenial = () => fakePermissions({ answer: 'deny', reason: ' ' })
+const silentDenial = () => fakePermissions({ answer: 'deny', reason: ' ', decidedBy: 'test' })
 
 describe('the suites reject broken implementations', () => {
   test('a journal that ignores the expected last item', async () => {

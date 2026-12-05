@@ -328,7 +328,7 @@ describe('final states', () => {
 
   test('a failed model call is recorded, nothing restarts it, and a resume tries again', () => {
     const c = conversation({ model: (_, n) => (n === 0 ? { error: '503' } : say('Back')) })
-    expect(c.send(hello).final).toEqual({ type: 'done' })
+    expect(c.send(hello).final).toEqual({ type: 'call_back' })
     expect(last(c.journal, 'model_failed')?.error).toBe('503')
     expect(c.requests).toHaveLength(1)
     expect(c.send({ type: 'resume' }).final).toEqual({ type: 'done' })
@@ -423,7 +423,7 @@ describe('tools', () => {
     const accepted = accept(
       state,
       { type: 'message', parts: [{ type: 'text', text: 'again' }], at: c.now() },
-      { conversationId: 'c1', freeText: 'private', toolMode: 'open', tools: [] },
+      { conversationId: 'c1', freeText: 'private', toolMode: 'open', instructions: '', tools: [] },
     )
     expect('items' in accepted && kinds(accepted.items)).toEqual(['message'])
   })
@@ -473,7 +473,7 @@ describe('determinism', () => {
     accept(
       state,
       { type: 'interrupt', at: c.now() },
-      { conversationId: 'c1', freeText: 'direct', toolMode: 'fixed', tools: [] },
+      { conversationId: 'c1', freeText: 'direct', toolMode: 'fixed', instructions: '', tools: [] },
     )
     expect(JSON.stringify(state)).toBe(frozen)
   })

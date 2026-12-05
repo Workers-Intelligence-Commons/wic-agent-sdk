@@ -1,25 +1,13 @@
-import type { CallMode, FreeText, JSONSchema, Meta, PresentedTool, ToolMode } from './journal.ts'
+import type {
+  CallMode,
+  FreeText,
+  JSONSchema,
+  PresentedTool,
+  ToolMode,
+  ToolSpec,
+} from './journal.ts'
 
-/** Vocabulary of MCP tool annotations, read by the permissions port. */
-export type ToolAnnotations = {
-  title?: string
-  readOnlyHint?: boolean
-  destructiveHint?: boolean
-  idempotentHint?: boolean
-  openWorldHint?: boolean
-}
-
-/** A tool as the application declares it. */
-export type ToolSpec = {
-  name: string
-  description: string
-  inputSchema: JSONSchema
-  /** The ways the tool can be called; when both are listed, the model chooses at each call. */
-  modes: readonly [CallMode, ...CallMode[]]
-  annotations?: ToolAnnotations
-  /** Free data set by the application, such as where the tool comes from. */
-  meta?: Meta
-}
+export type { ToolAnnotations, ToolSpec } from './journal.ts'
 
 /** The argument through which the model chooses a background call, when a tool allows both. */
 export const BACKGROUND_ARGUMENT = 'background'
@@ -49,7 +37,8 @@ export const SEARCH_TOOL: ToolSpec = {
 
 export const CALL_TOOL: ToolSpec = {
   name: 'call_tool',
-  description: 'Call a tool found with search_tools, by its name, with its input.',
+  description:
+    'Call a tool found with search_tools, by its name, with its input. When the tool lists both modes, set background to true to run it in the background.',
   inputSchema: {
     type: 'object',
     properties: {
@@ -101,13 +90,78 @@ export function presentedTools(
   return [...own, ...(freeText === 'private' ? [SAY_TOOL] : [])].map(presentTool)
 }
 
-/** How a call runs: the only mode its tool allows, or the model's choice when it allows both. */
-export function callMode(tool: PresentedTool | undefined, input: unknown): CallMode {
-  if (!tool || tool.modes.length === 0) return 'awaited'
-  if (tool.modes.length === 1) return tool.modes[0] as CallMode
-  const chosen =
-    typeof input === 'object' && input !== null
-      ? (input as Record<string, unknown>)[BACKGROUND_ARGUMENT]
-      : undefined
-  return chosen === true ? 'background' : 'awaited'
+const asRecord = (value: unknown): Record<string, unknown> | undefined =>
+  typeof value === 'object' && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined
+
+/** The tool a call reaches and the input it passes: in the open mode, the tool `call_tool` names. */
+export function reachedTool(
+  call: { tool: string; input: unknown },
+  toolMode: ToolMode,
+): { tool: string; input: unknown } {
+  if (toolMode !== 'open' || call.tool !== CALL_TOOL.name) {
+    return { tool: call.tool, input: call.input }
+  }
+  const input = asRecord(call.input) ?? {}
+  return {
+    tool: typeof input['name'] === 'string' ? input['name'] : '',
+    input: input['input'] ?? {},
+  }
+}
+
+export const allowsBoth = (modes: readonly CallMode[]) =>
+  modes.includes('awaited') && modes.includes('background')
+
+/**
+ * How a call runs: the only mode its tool allows, or the model's choice when it allows both. In
+ * the open mode the modes are those of the tool `call_tool` reaches, and the model may set the
+ * background argument on `call_tool` or inside the input it passes.
+ */
+export function callMode(
+  modes: readonly CallMode[] | undefined,
+  inputs: readonly unknown[],
+): CallMode {
+  if (!modes || modes.length === 0) return 'awaited'
+  if (!allowsBoth(modes)) return modes[0] as CallMode
+  const chosen = inputs.some((input) => asRecord(input)?.[BACKGROUND_ARGUMENT] === true)
+  return chosen ? 'background' : 'awaited'
+}
+
+/** The input a tool receives: the background argument is the harness's, not the tool's. */
+export function withoutBackground(input: unknown, modes: readonly CallMode[]): unknown {
+  const record = asRecord(input)
+  if (!record || !allowsBoth(modes) || !(BACKGROUND_ARGUMENT in record)) return input
+  const { [BACKGROUND_ARGUMENT]: _, ...rest } = record
+  return rest
+}
+
+/** Tools whose name or description holds the most words of the query, best first. */
+export function searchTools(specs: readonly ToolSpec[], query: string): ToolSpec[] {
+  const words = query.toLowerCase().split(/\W+/u).filter(Boolean)
+  return specs
+    .map((spec) => {
+      const haystack = `${spec.name} ${spec.description}`.toLowerCase()
+      return { spec, score: words.filter((w) => haystack.includes(w)).length }
+    })
+    .filter((s) => s.score > 0)
+    .toSorted((a, b) => b.score - a.score || (a.spec.name < b.spec.name ? -1 : 1))
+    .map((s) => s.spec)
+}
+
+/**
+ * What `search_tools` returns: each tool's own input schema and modes. The background choice goes
+ * on `call_tool`, so it is not added to the schemas listed here.
+ */
+export function searchResult(specs: readonly ToolSpec[], query: unknown): string {
+  const found = searchTools(specs, typeof query === 'string' ? query : '')
+  if (found.length === 0) return 'No tool matches.'
+  return JSON.stringify(
+    found.map((spec) => ({
+      name: spec.name,
+      description: spec.description,
+      inputSchema: spec.inputSchema,
+      modes: spec.modes,
+    })),
+  )
 }

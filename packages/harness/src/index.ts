@@ -12,8 +12,9 @@ export type {
   Limits,
 } from './decide.ts'
 export type { ToolAnnotations, ToolSpec } from './tools.ts'
-export { BACKGROUND_ARGUMENT, CALL_TOOL, SAY_TOOL, SEARCH_TOOL } from './tools.ts'
+export { BACKGROUND_ARGUMENT, CALL_TOOL, reachedTool, SAY_TOOL, SEARCH_TOOL } from './tools.ts'
 export type { ModelItem, Summary, ViewEntry } from './view.ts'
+export type { JournalViolation } from './violations.ts'
 export { journalViolations } from './violations.ts'
 export * from './failures.ts'
 export type {

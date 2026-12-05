@@ -1,17 +1,18 @@
 // An ACP agent over any harness: an editor's session is a conversation, its prompt is a message,
 // and whatever the harness then waits for that the editor can settle (a pending permission, a call
-// to the editor's files or terminal, an `ask_user` question) is asked of the editor and sent back
-// as an input, until the harness waits for nothing the editor can give.
+// the application routes to the editor's files or terminal, an `ask_user` question) is asked of the
+// editor and sent back as an input, until the harness waits for nothing the editor can give.
 
 import * as acp from '@agentclientprotocol/sdk'
-import type {
-  CallState,
-  FinalState,
-  Harness,
-  HarnessEvent,
-  Input,
-  Part,
-  SendFailure,
+import {
+  type CallState,
+  type FinalState,
+  type Harness,
+  type HarnessEvent,
+  type Input,
+  type Part,
+  reachedTool,
+  type SendFailure,
 } from '@workers-intelligence-commons/harness'
 import { ASK_USER_TOOL, answerInput } from '@workers-intelligence-commons/question-tools'
 import { Cause, Effect, Exit, Stream } from 'effect'
@@ -19,18 +20,25 @@ import { Cause, Effect, Exit, Stream } from 'effect'
 import {
   type EditorCall,
   type EditorCapabilities,
-  isEditorTool,
+  editorOffers,
+  type EditorRoutes,
   readEditorCall,
 } from './editor-tools.ts'
 import { askThroughEditor } from './questions.ts'
-import { type Presenter, presenter, reachedTool, toolKind, toolTitle, toParts } from './updates.ts'
+import { type Presenter, presenter, toolKind, toolTitle, toParts } from './updates.ts'
 
 export type AcpAgentOptions = {
   /**
    * Builds the harness once the editor has said what it offers, at `initialize`. Its tools usually
-   * combine the application's own with `editorTools(editor)` and, for questions, `askUserTools`.
+   * combine the application's own, `editorToolsPort` over the tools it routes to the editor, and,
+   * for questions, `askUserTools`.
    */
   harness: (editor: EditorCapabilities) => Harness
+  /**
+   * The application's tools that the editor carries out, by name. A call to one of them runs on
+   * the editor when the editor offers its operation; otherwise it is left to the application.
+   */
+  editorRoutes?: EditorRoutes
   /** The current time, as an ISO 8601 date, which every input carries. */
   now: () => string
   /** The conversation behind a new session; it becomes the session's identifier. */
@@ -137,7 +145,7 @@ export function acpAgent(options: AcpAgentOptions): acp.AgentApp {
     signal: AbortSignal,
   ): Promise<{ output: Part[]; isError?: boolean }> {
     const request = { cancellationSignal: signal }
-    switch (call.tool) {
+    switch (call.operation) {
       case 'read_text_file': {
         const { content } = await editor.request(
           'fs/read_text_file',
@@ -216,7 +224,7 @@ export function acpAgent(options: AcpAgentOptions): acp.AgentApp {
           toolCall: {
             toolCallId: call.callId,
             title: toolTitle(reached.tool, reached.input),
-            kind: toolKind(reached.tool),
+            kind: toolKind(options.editorRoutes?.[reached.tool]),
             status: 'pending',
             rawInput: reached.input,
           },
@@ -244,8 +252,9 @@ export function acpAgent(options: AcpAgentOptions): acp.AgentApp {
 
     if (call.permission !== 'allow' || !call.running) return undefined
 
-    if (isEditorTool(reached.tool)) {
-      const parsed = readEditorCall(reached.tool, reached.input)
+    const operation = options.editorRoutes?.[reached.tool]
+    if (operation && editorOffers(ready().capabilities, operation)) {
+      const parsed = readEditorCall(operation, reached.input)
       let outcome: { output: Part[]; isError?: boolean }
       if ('error' in parsed) outcome = { output: textParts(parsed.error), isError: true }
       else {
@@ -364,14 +373,14 @@ export function acpAgent(options: AcpAgentOptions): acp.AgentApp {
     .onRequest('session/new', ({ params }) => {
       ready()
       const sessionId = options.newConversationId({ cwd: params.cwd })
-      sessions.set(sessionId, { cwd: params.cwd, presenter: presenter() })
+      sessions.set(sessionId, { cwd: params.cwd, presenter: presenter(options.editorRoutes) })
       return { sessionId }
     })
     .onRequest('session/load', async ({ params, client: editor }) => {
       const state = await ready().harness.replay(params.sessionId)
       if ('_tag' in state) throw acp.RequestError.internalError(undefined, describe(state))
       if (state.items.length === 0) throw acp.RequestError.sessionNotFound(params.sessionId)
-      const session: Session = { cwd: params.cwd, presenter: presenter() }
+      const session: Session = { cwd: params.cwd, presenter: presenter(options.editorRoutes) }
       sessions.set(params.sessionId, session)
       for (const item of state.items) {
         for (const update of session.presenter.item(item, true))

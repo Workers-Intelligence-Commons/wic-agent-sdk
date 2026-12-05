@@ -69,6 +69,12 @@ export type ToolsPort = {
    * conversation opens is the one presented for its whole life.
    */
   readonly list: (conversationId: string) => Effect.Effect<readonly ToolSpec[], ToolFailure>
+  /**
+   * Runs a call. The harness records the outcome only after `run` returns, so when that record
+   * cannot be written, for example on a journal conflict or a Worker stopped mid-call, a later
+   * `send` runs the call again under the same `callId`. A tool whose effect must not happen twice
+   * recognizes the `callId` it already ran.
+   */
   readonly run: (request: ToolRequest) => Effect.Effect<ToolRun, ToolFailure>
 }
 
@@ -103,6 +109,16 @@ export type JournalPort = {
     conversationId: string,
     expectedLast: string | null,
     items: readonly Item[],
+  ) => Effect.Effect<void, JournalFailure>
+  /**
+   * Replaces an item's `meta`, or removes it when `meta` is undefined, and changes nothing else.
+   * Metadata belongs to the application: the harness never calls this, and the item stays the last
+   * one or not as it was. Fails with `JournalFailed` when the conversation holds no such item.
+   */
+  readonly setMeta: (
+    conversationId: string,
+    itemId: string,
+    meta: Meta | undefined,
   ) => Effect.Effect<void, JournalFailure>
 }
 

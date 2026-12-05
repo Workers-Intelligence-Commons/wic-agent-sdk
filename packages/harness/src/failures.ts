@@ -33,6 +33,9 @@ export class JournalFailed extends Data.TaggedError('JournalFailed')<{ message: 
 /** An outcome or a permission decision named a call the conversation does not hold. */
 export class UnknownCall extends Data.TaggedError('UnknownCall')<{ callId: string }> {}
 
+/** An input the harness cannot take, such as one whose time is not a date; nothing is written. */
+export class InvalidInput extends Data.TaggedError('InvalidInput')<{ message: string }> {}
+
 export type ModelFailure = ModelFailed | AdapterCrashed
 export type ToolFailure = ToolFailed | AdapterCrashed
 export type PermissionsFailure = PermissionsFailed | AdapterCrashed
@@ -42,4 +45,9 @@ export type JournalFailure = JournalConflict | JournalFailed | AdapterCrashed
  * Why a call to `send` ended without a final state. Model and tool failures are not here: they are
  * written into the journal, where the model sees them.
  */
-export type SendFailure = UnknownCall | JournalFailure | PermissionsFailure | ToolFailure
+export type SendFailure =
+  | UnknownCall
+  | InvalidInput
+  | JournalFailure
+  | PermissionsFailure
+  | ToolFailure

@@ -10,8 +10,10 @@ import {
   type PermissionsPort,
 } from '@workers-intelligence-commons/harness'
 
-import type { LineageFailure } from './port.ts'
+import type { LineageFailure, LineagePort } from './port.ts'
 import {
+  ANSWER,
+  ASK,
   CREATE_CHILD,
   decideLineage,
   isLineageTool,
@@ -35,6 +37,31 @@ const toPermissionsFailure = (failure: LineageFailure): PermissionsFailure =>
     ? new PermissionsFailed({ message: failure.message })
     : new AdapterCrashed({ port: 'permissions', cause: failure.cause })
 
+/** Whether `from` waits for `on` through a chain of awaited questions and tasks. */
+function awaits(
+  port: LineagePort,
+  from: string,
+  on: string,
+): Effect.Effect<boolean, LineageFailure> {
+  return Effect.gen(function* () {
+    const seen = new Set([from])
+    const queue = [from]
+    for (let current = queue.shift(); current !== undefined; current = queue.shift()) {
+      const waitedOn = (yield* port.questionsOf(current)).filter(
+        (q) => q.asker === current && q.mode === 'awaited',
+      )
+      for (const { addressee } of waitedOn) {
+        if (addressee === on) return true
+        if (!seen.has(addressee)) {
+          seen.add(addressee)
+          queue.push(addressee)
+        }
+      }
+    }
+    return false
+  })
+}
+
 function lineageDecision(
   options: LineageOptions,
   request: PermissionRequest & { tool: Parameters<typeof decideLineage>[0] },
@@ -47,7 +74,22 @@ function lineageDecision(
     if (call.tool === CREATE_CHILD) return decideLineage(call.tool, { caller, budgetLeft })
     const targetId = yield* resolve(options, request.conversationId, call.conversation)
     const target = yield* placeOf(options.port, targetId)
-    return decideLineage(call.tool, { caller, target, budgetLeft })
+    const facts = { caller, target, budgetLeft }
+    if (call.tool === ANSWER) {
+      const asked = yield* options.port.questionsOf(request.conversationId)
+      const askedCaller = asked.some(
+        (q) =>
+          q.asker === targetId &&
+          q.callId === call.question &&
+          q.addressee === request.conversationId,
+      )
+      return decideLineage(call.tool, { ...facts, askedCaller })
+    }
+    if (call.tool === ASK) {
+      const awaitsCaller = yield* awaits(options.port, targetId, request.conversationId)
+      return decideLineage(call.tool, { ...facts, awaitsCaller })
+    }
+    return decideLineage(call.tool, facts)
   })
 }
 

@@ -12,5 +12,8 @@
     "@workers-intelligence-commons/harness": "workspace:*",
     "@workers-intelligence-commons/question-tools": "workspace:*",
     "effect": "4.2.0"
+  },
+  "devDependencies": {
+    "@workers-intelligence-commons/testing": "workspace:*"
   }
 }

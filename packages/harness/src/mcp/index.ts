@@ -46,7 +46,15 @@ export type McpOptions = {
 }
 
 /** The tools of every server, and a way to close the connections. */
-export type McpTools = ToolsPort & { close: () => Promise<void> }
+export type McpTools = ToolsPort & {
+  /**
+   * Tries again every server whose connection is closed or never opened, and resolves once each
+   * attempt has ended, whether it succeeded or not. Listing never connects: a server's tools
+   * appear in the list after a reconnection reaches it.
+   */
+  reconnect: () => Promise<void>
+  close: () => Promise<void>
+}
 
 /** Values the MCP specification gives an annotation a server leaves out. */
 const DEFAULT_ANNOTATIONS: Required<Omit<ToolAnnotations, 'title'>> = {
@@ -197,11 +205,9 @@ class Connection {
     return this.#connecting
   }
 
-  /** Reopens a dropped connection in the background, without delaying the turn. */
-  revive() {
-    if (!this.#closed && !this.#client && !this.#connecting) {
-      void this.client().catch(() => undefined)
-    }
+  /** Opens the connection if it is not open; a failure leaves it closed. */
+  async reconnect() {
+    if (!this.#closed && !this.#client) await this.client().catch(() => undefined)
   }
 
   async call(name: string, input: unknown, signal: AbortSignal): Promise<ToolRun> {
@@ -237,8 +243,9 @@ function offered(server: McpServer, name: string) {
 
 /**
  * Connects the servers and serves their tools. A server that cannot be reached does not hold the
- * others back: each listing tries it again in the background, and its tools appear once it answers.
- * The SDK never authenticates: an HTTP server is reached only through the `fetch` it is given.
+ * others back: `reconnect` tries it again, and its tools appear once it answers. A call to a tool
+ * whose server dropped reopens that connection first. The SDK never authenticates: an HTTP server
+ * is reached only through the `fetch` it is given.
  */
 export async function connectMcp(
   servers: readonly McpServer[],
@@ -248,7 +255,6 @@ export async function connectMcp(
   await Promise.all(connections.map((c) => c.client().catch(() => undefined)))
   const tools = () =>
     connections.flatMap((connection) => {
-      connection.revive()
       const { server } = connection
       return connection.tools
         .filter((t) => offered(server, t.name))
@@ -276,6 +282,9 @@ export async function connectMcp(
         },
         catch: (error) => new ToolFailed({ message: messageOf(error) }),
       }),
+    reconnect: async () => {
+      await Promise.all(connections.map((c) => c.reconnect()))
+    },
     close: async () => {
       await Promise.all(connections.map((c) => c.close()))
     },

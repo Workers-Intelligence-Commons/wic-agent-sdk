@@ -91,6 +91,13 @@ export type LineageFacts = {
   target?: Place
   /** Messages between agents the caller's tree may still send. */
   budgetLeft: number
+  /** For `answer`: whether the target has an open question with that identifier for the caller. */
+  askedCaller?: boolean
+  /**
+   * For `ask`: whether the target waits, through awaited questions or tasks, possibly by way of
+   * other conversations, for the caller. It then cannot read a question before the caller answers.
+   */
+  awaitsCaller?: boolean
 }
 
 export type LineageDecision = { answer: 'allow' } | { answer: 'deny'; reason: string }
@@ -103,9 +110,11 @@ export const SPENDS_BUDGET: readonly LineageTool[] = [CREATE_CHILD, SEND_MESSAGE
 
 /**
  * The lineage rules. A conversation may create children; stop only its own descendants, whose
- * subtrees stop with them; and message, ask or answer any other conversation of its tree. Creating,
- * messaging and asking each spend one message of the tree's budget, and are denied once it is spent.
- * Answers are free, so that a question asked within the budget can always be answered.
+ * subtrees stop with them; message or ask any other conversation of its tree; and answer only a
+ * question or task given to it. It may not ask a conversation that waits for it, which could never
+ * read the question. Creating, messaging and asking each spend one message of the tree's budget,
+ * and are denied once it is spent. Answers are free, so that a question asked within the budget can
+ * always be answered.
  */
 export function decideLineage(tool: LineageTool, facts: LineageFacts): LineageDecision {
   if (SPENDS_BUDGET.includes(tool) && facts.budgetLeft <= 0) {
@@ -120,7 +129,16 @@ export function decideLineage(tool: LineageTool, facts: LineageFacts): LineageDe
       ? ALLOW
       : deny('A conversation can stop only its children and their descendants.')
   }
-  return rootOf(target) === rootOf(facts.caller)
-    ? ALLOW
-    : deny('That conversation is not in the same tree.')
+  if (rootOf(target) !== rootOf(facts.caller)) {
+    return deny('That conversation is not in the same tree.')
+  }
+  if (tool === ANSWER && facts.askedCaller !== true) {
+    return deny('That conversation has no open question or task with this identifier for you.')
+  }
+  if (tool === ASK && facts.awaitsCaller === true) {
+    return deny(
+      `That conversation is waiting for your answer and cannot read a question before it. Use ${ANSWER} or ${SEND_MESSAGE} instead.`,
+    )
+  }
+  return ALLOW
 }

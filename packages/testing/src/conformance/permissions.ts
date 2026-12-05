@@ -74,9 +74,15 @@ function answerCase(
         check(answer.reason.trim().length > 0, 'a denial gives a reason')
       }
       if (answer.answer === 'pending') {
-        checkEqual(Object.keys(answer), ['answer'], 'a pending answer carries nothing else')
-      } else if (answer.decidedBy !== undefined) {
-        check(typeof answer.decidedBy === 'string', 'who decided is a string')
+        check(
+          Object.keys(answer).every((k) => k === 'answer' || k === 'decidedBy'),
+          'a pending answer carries nothing but what made it pending',
+        )
+      } else {
+        check(
+          typeof answer.decidedBy === 'string' && answer.decidedBy !== '',
+          'a decision names who decided',
+        )
       }
     },
   }

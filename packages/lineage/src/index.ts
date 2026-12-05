@@ -1,4 +1,10 @@
-export type { CreateRequest, LineageFailure, LineagePort, PromiseLineage } from './port.ts'
+export type {
+  CreateRequest,
+  LineageFailure,
+  LineagePort,
+  PromiseLineage,
+  Question,
+} from './port.ts'
 export { Lineage, LineageCrashed, LineageFailed, lineageFromPromise } from './port.ts'
 export type { LineageCall, LineageDecision, LineageFacts, LineageTool, Place } from './rules.ts'
 export {

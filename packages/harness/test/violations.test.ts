@@ -11,7 +11,9 @@ const opened: Item = {
   conversationId: 'c',
   freeText: 'direct',
   toolMode: 'fixed',
+  instructions: '',
   tools: [],
+  specs: [],
 }
 const call: Item = {
   id: 'k',
@@ -30,7 +32,7 @@ test('a model response after a call without a result breaks the provider rule', 
     { id: 'm', at, kind: 'message', parts: [] },
     { id: 'r', at, kind: 'text', text: 'too early' },
   ]
-  expect(journalViolations(journal)).toEqual(['model called before the result of: k1'])
+  expect(journalViolations(journal)).toEqual([{ _tag: 'ModelBeforeResult', callIds: ['k1'] }])
 })
 
 test('an outcome needs the receipt of a background call', () => {
@@ -40,5 +42,5 @@ test('an outcome needs the receipt of a background call', () => {
     { id: 'r', at, kind: 'tool_result', callId: 'k1', output: [] },
     { id: 'x', at, kind: 'tool_outcome', callId: 'k1', output: [] },
   ]
-  expect(journalViolations(journal)).toEqual(['outcome without a receipt: k1'])
+  expect(journalViolations(journal)).toEqual([{ _tag: 'OutcomeWithoutReceipt', callId: 'k1' }])
 })

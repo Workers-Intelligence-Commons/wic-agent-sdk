@@ -12,8 +12,12 @@
     "./codecs": "./src/codecs/index.ts"
   },
   "dependencies": {
+    "@cfworker/json-schema": "4.1.8",
     "@modelcontextprotocol/client": "2.4.0",
     "effect": "4.2.0",
     "yaml": "2.9.1"
+  },
+  "devDependencies": {
+    "@workers-intelligence-commons/testing": "workspace:*"
   }
 }

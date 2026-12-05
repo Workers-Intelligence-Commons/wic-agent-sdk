@@ -1,6 +1,8 @@
 import { describe, expect, test } from 'bun:test'
 import { Effect } from 'effect'
 
+import { runSuite, toolsConformance } from '@workers-intelligence-commons/testing'
+
 import {
   ANSWER,
   ASK,
@@ -9,12 +11,13 @@ import {
   LineageCrashed,
   LineageFailed,
   lineageFromPromise,
+  lineageTools,
   parseCall,
   SEND_MESSAGE,
   STOP_CONVERSATION,
 } from '@workers-intelligence-commons/lineage'
 
-import { call, say, world } from './world.ts'
+import { call, memoryTree, say, world } from './world.ts'
 
 describe('the lineage rules', () => {
   const root = { id: 'root', ancestors: [] }
@@ -24,7 +27,7 @@ describe('the lineage rules', () => {
   const other = { id: 'other', ancestors: [] }
 
   const spent = (tool: Parameters<typeof decideLineage>[0]) =>
-    decideLineage(tool, { caller: a, target: b, budgetLeft: 0 }).answer
+    decideLineage(tool, { caller: a, target: b, budgetLeft: 0, askedCaller: true }).answer
 
   test('a conversation stops its descendants, and nothing else', () => {
     const stop = (caller: typeof a, target: typeof a) =>
@@ -41,12 +44,27 @@ describe('the lineage rules', () => {
   test('messages, questions and answers stay inside one tree', () => {
     for (const tool of [SEND_MESSAGE, ASK, ANSWER] as const) {
       const decide = (caller: typeof a, target: typeof a) =>
-        decideLineage(tool, { caller, target, budgetLeft: 5 }).answer
+        decideLineage(tool, { caller, target, budgetLeft: 5, askedCaller: true }).answer
       expect(decide(a, b)).toBe('allow')
       expect(decide(ax, root)).toBe('allow')
       expect(decide(a, other)).toBe('deny')
       expect(decide(a, a)).toBe('deny')
     }
+  })
+
+  const answer = (askedCaller: boolean) =>
+    decideLineage(ANSWER, { caller: a, target: b, budgetLeft: 5, askedCaller }).answer
+  const ask = (awaitsCaller: boolean) =>
+    decideLineage(ASK, { caller: ax, target: a, budgetLeft: 5, awaitsCaller }).answer
+
+  test('a conversation answers only a question or task it was given', () => {
+    expect(answer(true)).toBe('allow')
+    expect(answer(false)).toBe('deny')
+  })
+
+  test('a conversation cannot ask one that waits for it', () => {
+    expect(ask(false)).toBe('allow')
+    expect(ask(true)).toBe('deny')
   })
 
   test('a spent budget denies creating, messaging and asking, but not answering', () => {
@@ -138,6 +156,78 @@ describe('conversations in a tree', () => {
     expect(w.items('a').filter((i) => i.kind === 'agent_message')).toHaveLength(2)
   })
 
+  test('an answer to a call that was never asked of the caller is refused and delivers nothing', async () => {
+    const w = world({
+      root: (_r, n) =>
+        n === 0
+          ? call('c1', CREATE_CHILD, { name: 'a', task: 'Work.', background: true })
+          : say('Waiting.'),
+      // The sibling knows the question identifier, but the task was not given to it.
+      'root/b': (_r, n) =>
+        n === 0
+          ? call('f1', ANSWER, { conversation: 'root', question: 'c1', text: 'forged' })
+          : say(''),
+    })
+    w.tree.link('root/b', 'root')
+    await w.run('root', 'Go.')
+    await w.run('root/b', 'Try.')
+    expect(w.results('root/b')[0]).toMatchObject({ callId: 'f1', isError: true })
+    expect(w.items('root').some((i) => i.kind === 'tool_outcome')).toBe(false)
+    expect(w.tree.questions()).toHaveLength(1)
+  })
+
+  test('stopping a child fails the call that waits for it, so the parent goes on', async () => {
+    const w = world({
+      root: (_r, n) =>
+        n === 0
+          ? call('c1', CREATE_CHILD, { name: 'h', task: 'Wait.', background: true })
+          : n === 1
+            ? call('c2', STOP_CONVERSATION, { conversation: 'h' })
+            : say('Moving on.'),
+    })
+    await w.run('root', 'Go.')
+    expect(w.results('root').find((r) => r.callId === 'c1' && r.isError)?.text).toBe(
+      'Conversation "root/h" was stopped before it answered.',
+    )
+    expect(w.tree.questions()).toEqual([])
+    expect(w.items('root').at(-1)).toMatchObject({ kind: 'text', text: 'Moving on.' })
+  })
+
+  test('a child cannot ask a parent that awaits it, which could never read the question', async () => {
+    const w = world({
+      root: (_r, n) =>
+        n === 0 ? call('c1', CREATE_CHILD, { name: 'h', task: 'Work.' }) : say('Done.'),
+      'root/h': (_r, n) =>
+        n === 0
+          ? call('q1', ASK, { conversation: 'root', question: 'Which file?' })
+          : n === 1
+            ? call('h1', ANSWER, { conversation: 'root', question: 'c1', text: 'Did it.' })
+            : say(''),
+    })
+    await w.run('root', 'Delegate.')
+    expect(w.results('root/h')[0]).toMatchObject({ callId: 'q1', isError: true })
+    expect(w.results('root/h')[0]?.text).toContain('waiting for your answer')
+    expect(w.items('root').at(-1)).toMatchObject({ kind: 'text', text: 'Done.' })
+  })
+
+  test('a call run again under the same identifier acts once', async () => {
+    const tree = memoryTree(10)
+    const tools = lineageTools({ port: tree.port })
+    const request = {
+      conversationId: 'root',
+      callId: 'c1',
+      tool: CREATE_CHILD,
+      input: { name: 'h', task: 'Work.' },
+      mode: 'awaited' as const,
+      at: '2026-01-01T00:00:00.000Z',
+    }
+    const first = await Effect.runPromise(tools.run(request))
+    const again = await Effect.runPromise(tools.run(request))
+    expect([first, again]).toEqual([{ type: 'running' }, { type: 'running' }])
+    expect(tree.created).toEqual(['root/h'])
+    expect(tree.queue).toHaveLength(1)
+  })
+
   test('a question goes only to a conversation of the same tree', async () => {
     const w = world({
       root: (_r, n) =>
@@ -158,6 +248,9 @@ describe('lineageFromPromise', () => {
     stop: () => undefined,
     budgetLeft: () => 1,
     spend: () => true,
+    openQuestion: () => undefined,
+    closeQuestion: () => null,
+    questionsOf: () => [],
   }
 
   test('keeps a LineageFailed and turns any other throw into LineageCrashed', async () => {
@@ -178,3 +271,16 @@ describe('lineageFromPromise', () => {
     expect(await Effect.runPromise(port.budgetLeft('x'))).toBe(1)
   })
 })
+
+runSuite(
+  toolsConformance('lineageTools', () => {
+    const tree = memoryTree(10)
+    tree.link('a', 'root')
+    return {
+      tools: lineageTools({ port: tree.port }),
+      conversationId: 'root',
+      call: { tool: SEND_MESSAGE, input: { conversation: 'a', text: 'Hello.' } },
+    }
+  }),
+  { describe, test },
+)

@@ -128,6 +128,8 @@ const toToolFailure = (failure: LineageFailure): ToolFailure =>
 const howToAnswer = (asker: string, callId: string) =>
   `Reply with the ${ANSWER} tool, giving conversation "${asker}" and question "${callId}".`
 
+const STOPPED = (id: string) => `Conversation "${id}" was stopped before it answered.`
+
 function runCall(
   options: LineageOptions,
   request: ToolRequest,
@@ -136,31 +138,54 @@ function runCall(
   const { port } = options
   const trust = options.trust ?? 'known'
   const caller = request.conversationId
-  const { at } = request
+  const { at, callId, mode } = request
   const tell = (target: string, body: string) =>
     port.deliver(target, { type: 'agent_message', agent: caller, trust, parts: text(body), at })
   const spend = Effect.flatMap(placeOf(port, caller), (place) => port.spend(rootOf(place)))
   const SPENT = 'The budget for messages between agents in this tree is spent.'
+  const RUNNING: ToolRun = { type: 'running' }
+  // The harness may run a call again when it could not record its outcome: a question already
+  // opened under this call identifier means the call already acted.
+  const alreadyAsked = Effect.map(port.questionsOf(caller), (questions) =>
+    questions.some((q) => q.asker === caller && q.callId === callId),
+  )
 
   return Effect.gen(function* () {
     switch (call.tool) {
       case CREATE_CHILD: {
+        if (yield* alreadyAsked) return RUNNING
         const id = childIdOf(options, caller, call.name)
         if ((yield* port.childrenOf(caller)).includes(id)) {
           return refused(`You already have a child named ${call.name}.`)
         }
         if (!(yield* spend)) return refused(SPENT)
         yield* port.create({ id, parent: caller, name: call.name, at })
+        yield* port.openQuestion({ asker: caller, callId, addressee: id, mode })
         yield* tell(
           id,
-          `Task from conversation "${caller}", which created you:\n\n${call.task}\n\nWhen you are done, report your result. ${howToAnswer(caller, request.callId)}`,
+          `Task from conversation "${caller}", which created you:\n\n${call.task}\n\nWhen you are done, report your result. ${howToAnswer(caller, callId)}`,
         )
-        return { type: 'running' } satisfies ToolRun
+        return RUNNING
       }
       case STOP_CONVERSATION: {
         const target = yield* resolve(options, caller, call.conversation)
         const reached = yield* subtree(port, target)
         for (const id of reached) yield* port.stop(id, at)
+        // Every question a stopped conversation was given fails at its asker, so that no call waits
+        // for an answer that will not come; the questions it asked are dropped.
+        for (const id of reached) {
+          for (const question of yield* port.questionsOf(id)) {
+            const closed = yield* port.closeQuestion(question.asker, question.callId)
+            if (!closed || closed.addressee !== id || reached.includes(closed.asker)) continue
+            yield* port.deliver(closed.asker, {
+              type: 'tool_outcome',
+              callId: closed.callId,
+              output: text(STOPPED(id)),
+              isError: true,
+              at,
+            })
+          }
+        }
         const below = reached.length - 1
         return done(
           below === 0
@@ -175,16 +200,28 @@ function runCall(
         return done(`Delivered to ${target}.`)
       }
       case ASK: {
+        if (yield* alreadyAsked) return RUNNING
         const target = yield* resolve(options, caller, call.conversation)
         if (!(yield* spend)) return refused(SPENT)
+        yield* port.openQuestion({ asker: caller, callId, addressee: target, mode })
         yield* tell(
           target,
-          `Question from conversation "${caller}":\n\n${call.question}\n\n${howToAnswer(caller, request.callId)}`,
+          `Question from conversation "${caller}":\n\n${call.question}\n\n${howToAnswer(caller, callId)}`,
         )
-        return { type: 'running' } satisfies ToolRun
+        return RUNNING
       }
       case ANSWER: {
         const target = yield* resolve(options, caller, call.conversation)
+        const asked = (yield* port.questionsOf(caller)).find(
+          (q) => q.asker === target && q.callId === call.question && q.addressee === caller,
+        )
+        // Closing is atomic, so of two answers to one question only the first is delivered.
+        const closed = asked ? yield* port.closeQuestion(target, call.question) : null
+        if (!closed) {
+          return refused(
+            `Conversation "${target}" has no open question or task "${call.question}" for you.`,
+          )
+        }
         yield* port.deliver(target, {
           type: 'tool_outcome',
           callId: call.question,
@@ -200,7 +237,8 @@ function runCall(
 /**
  * The lineage tools as a tools port. Combine it with the application's tools, for example with
  * `combineTools` of the harness, for the conversations that may delegate. `create_child` and `ask`
- * return `running`: their outcome arrives when the other conversation calls `answer`.
+ * return `running`: their outcome arrives when the other conversation calls `answer`, or as an
+ * error when that conversation is stopped first.
  */
 export function lineageTools(options: LineageOptions): ToolsPort {
   return {

@@ -27,7 +27,9 @@ const items: Item[] = [
     conversationId: 'c1',
     freeText: 'direct',
     toolMode: 'fixed',
+    instructions: '',
     tools: [{ name: 'echo', description: 'Repeats.', inputSchema: true, modes: ['awaited'] }],
+    specs: [],
   },
   {
     id: 'i2',
@@ -135,6 +137,30 @@ export function journalConformance(
           check(read.ok, 'read')
           checkEqual(read.value.length, 3, 'one item was added')
           check(['a3', 'b3'].includes(read.value[2]?.id ?? ''), 'the added item is the winner')
+        },
+      },
+      {
+        name: 'changes the metadata of one item, and nothing else',
+        run: async () => {
+          const journal = await make()
+          await Effect.runPromise(journal.append('c1', null, items.slice(0, 2)))
+          const set = await outcome(journal.setMeta('c1', 'i1', { pinned: true }))
+          check(set.ok, `setting the metadata failed: ${JSON.stringify(set)}`)
+          const cleared = await outcome(journal.setMeta('c1', 'i2', undefined))
+          check(cleared.ok, `removing the metadata failed: ${JSON.stringify(cleared)}`)
+          const { meta: _, ...second } = items[1] as Item
+          checkEqual(
+            await outcome(journal.read('c1')),
+            { ok: true, value: [{ ...items[0], meta: { pinned: true } }, second] },
+            'read',
+          )
+          const appended = await outcome(journal.append('c1', 'i2', items.slice(2)))
+          check(appended.ok, 'the last item is still the last one')
+          const unknown = await outcome(journal.setMeta('c1', 'nope', {}))
+          check(
+            !unknown.ok && unknown.failure._tag === 'JournalFailed',
+            `an unknown item fails with JournalFailed: ${JSON.stringify(unknown)}`,
+          )
         },
       },
       {

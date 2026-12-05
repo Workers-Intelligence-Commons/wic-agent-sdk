@@ -6,7 +6,53 @@
     "suspicious": "error"
   },
   "rules": {
-    "no-underscore-dangle": ["error", { "allow": ["_tag"] }]
+    "no-underscore-dangle": [
+      "error",
+      {
+        "allow": ["_tag"]
+      }
+    ]
   },
-  "ignorePatterns": ["node_modules"]
+  "ignorePatterns": ["node_modules"],
+  "overrides": [
+    {
+      "files": ["packages/*/src/**/*.ts"],
+      "rules": {
+        "no-restricted-properties": [
+          "error",
+          {
+            "object": "Date",
+            "property": "now",
+            "message": "The SDK never reads the clock: time comes in with each input."
+          },
+          {
+            "object": "performance",
+            "property": "now",
+            "message": "The SDK never reads the clock: time comes in with each input."
+          },
+          {
+            "object": "Math",
+            "property": "random",
+            "message": "The SDK draws no randomness: identifiers come from content."
+          },
+          {
+            "object": "crypto",
+            "property": "randomUUID",
+            "message": "The SDK draws no randomness: identifiers come from content."
+          },
+          {
+            "object": "crypto",
+            "property": "getRandomValues",
+            "message": "The SDK draws no randomness: identifiers come from content."
+          }
+        ]
+      }
+    },
+    {
+      "files": ["packages/*/src/**/node.ts"],
+      "rules": {
+        "no-restricted-properties": "off"
+      }
+    }
+  ]
 }

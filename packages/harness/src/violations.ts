@@ -1,47 +1,67 @@
 import type { Item } from './journal.ts'
+import { isModelOutput } from './state.ts'
 
-/** Broken journal invariants, one line each; an empty list means a valid journal. */
-export function journalViolations(items: readonly Item[]): string[] {
-  const out: string[] = []
+/** A broken journal invariant, one kind per tag so that a storage check can tell them apart. */
+export type JournalViolation =
+  | { _tag: 'DuplicateId'; id: string }
+  /** The first item is not `opened`, or an `opened` item comes later. */
+  | { _tag: 'MisplacedOpened'; id: string }
+  /** A model response came while these calls still had no result. */
+  | { _tag: 'ModelBeforeResult'; callIds: string[] }
+  | { _tag: 'DuplicateCallId'; callId: string }
+  | { _tag: 'ResultWithoutCall'; callId: string }
+  | { _tag: 'SeveralResults'; callId: string }
+  | { _tag: 'ReceiptForAwaitedCall'; callId: string }
+  | { _tag: 'OutcomeWithoutReceipt'; callId: string }
+  | { _tag: 'SeveralOutcomes'; callId: string }
+  | { _tag: 'ItemWithoutCall'; kind: 'permission' | 'tool_running'; callId: string }
+
+/** Broken journal invariants; an empty list means a valid journal. */
+export function journalViolations(items: readonly Item[]): JournalViolation[] {
+  const out: JournalViolation[] = []
   const ids = new Set<string>()
   const calls = new Map<string, { mode: string; result?: boolean; receipt?: boolean }>()
   const outcomes = new Set<string>()
   let inResponse = false
   items.forEach((item, index) => {
-    if (ids.has(item.id)) out.push(`duplicate identifier: ${item.id}`)
+    if (ids.has(item.id)) out.push({ _tag: 'DuplicateId', id: item.id })
     ids.add(item.id)
     if ((item.kind === 'opened') !== (index === 0)) {
-      out.push(`the journal must open with one opened item: ${item.id}`)
+      out.push({ _tag: 'MisplacedOpened', id: item.id })
     }
-    const isOutput = item.kind === 'text' || item.kind === 'reasoning' || item.kind === 'tool_call'
+    const isOutput = isModelOutput(item)
     if (isOutput && !inResponse) {
       const open = [...calls].filter(([, c]) => !c.result).map(([id]) => id)
-      if (open.length > 0) out.push(`model called before the result of: ${open.join(', ')}`)
+      if (open.length > 0) out.push({ _tag: 'ModelBeforeResult', callIds: open })
     }
     inResponse = isOutput
     switch (item.kind) {
       case 'tool_call':
-        if (calls.has(item.callId)) out.push(`call identifier used twice: ${item.callId}`)
+        if (calls.has(item.callId)) out.push({ _tag: 'DuplicateCallId', callId: item.callId })
         calls.set(item.callId, { mode: item.mode })
         break
       case 'tool_result': {
         const call = calls.get(item.callId)
-        if (!call) out.push(`result without a call before it: ${item.callId}`)
-        else if (call.result) out.push(`several results: ${item.callId}`)
+        if (!call) out.push({ _tag: 'ResultWithoutCall', callId: item.callId })
+        else if (call.result) out.push({ _tag: 'SeveralResults', callId: item.callId })
         else if (item.receipt && call.mode !== 'background') {
-          out.push(`receipt for an awaited call: ${item.callId}`)
+          out.push({ _tag: 'ReceiptForAwaitedCall', callId: item.callId })
         } else calls.set(item.callId, { ...call, result: true, receipt: item.receipt === true })
         break
       }
       case 'tool_outcome': {
-        if (!calls.get(item.callId)?.receipt) out.push(`outcome without a receipt: ${item.callId}`)
-        if (outcomes.has(item.callId)) out.push(`several outcomes: ${item.callId}`)
+        if (!calls.get(item.callId)?.receipt) {
+          out.push({ _tag: 'OutcomeWithoutReceipt', callId: item.callId })
+        }
+        if (outcomes.has(item.callId)) out.push({ _tag: 'SeveralOutcomes', callId: item.callId })
         outcomes.add(item.callId)
         break
       }
       case 'permission':
       case 'tool_running':
-        if (!calls.has(item.callId)) out.push(`${item.kind} without a call: ${item.callId}`)
+        if (!calls.has(item.callId)) {
+          out.push({ _tag: 'ItemWithoutCall', kind: item.kind, callId: item.callId })
+        }
         break
     }
   })

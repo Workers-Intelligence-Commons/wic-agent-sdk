@@ -6,6 +6,7 @@ import { Effect } from 'effect'
 
 import type { ToolRequest } from '@workers-intelligence-commons/harness'
 import { annotations, connectMcp, toParts } from '@workers-intelligence-commons/harness/mcp'
+import { runSuite, toolsConformance } from '@workers-intelligence-commons/testing'
 
 type Rpc = {
   jsonrpc: '2.0'
@@ -161,3 +162,22 @@ describe('MCP', () => {
     ])
   })
 })
+
+runSuite(
+  toolsConformance('connectMcp', async () => {
+    const server = fakeServer([], 'secret')
+    const tools = await connectMcp([
+      {
+        name: 'notes',
+        url: 'https://notes.example/mcp',
+        fetch: (input, init) => {
+          const headers = new Headers(init?.headers)
+          headers.set('authorization', 'Bearer secret')
+          return server(input, { ...init, headers })
+        },
+      },
+    ])
+    return { tools, call: { tool: 'notes__search', input: { query: 'x' } } }
+  }),
+  { describe, test },
+)

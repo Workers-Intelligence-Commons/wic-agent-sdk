@@ -44,7 +44,8 @@ export const emptyState: State = {
   failed: false,
 }
 
-const isModelOutput = (item: Item | undefined) =>
+/** Items a model response is written as; a run of them is one response. */
+export const isModelOutput = (item: { kind: string } | undefined) =>
   item?.kind === 'text' || item?.kind === 'reasoning' || item?.kind === 'tool_call'
 
 function updateCall(state: State, callId: string, change: (call: CallState) => CallState): State {
@@ -133,7 +134,10 @@ export function replay(items: readonly Item[]): State {
 export const findCall = (state: State, callId: string): CallState | undefined =>
   state.calls.find((c) => c.callId === callId)
 
-/** Calls that still keep something from the model: no result yet, or a background outcome. */
+/** The call still keeps something from the model: no result yet, or a background outcome. */
+export const isOpen = (call: CallState) =>
+  call.result === 'none' || (call.result === 'receipt' && !call.outcome)
+
 export function openCalls(state: State): CallState[] {
-  return state.calls.filter((c) => c.result === 'none' || (c.result === 'receipt' && !c.outcome))
+  return state.calls.filter(isOpen)
 }

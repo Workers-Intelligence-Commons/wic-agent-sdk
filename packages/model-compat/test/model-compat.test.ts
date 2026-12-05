@@ -11,6 +11,8 @@ import {
   type SendFailed,
   toolsFromPromise,
 } from '@workers-intelligence-commons/harness'
+import { modelConformance, runSuite } from '@workers-intelligence-commons/testing'
+
 import {
   isRetryableStatus,
   type ModelUsage,
@@ -301,7 +303,9 @@ describe('openResponsesModel inside the harness', () => {
         list: () => [],
         run: async () => ({ type: 'done', output: [] }),
       }),
-      permissions: permissionsFromPromise({ check: () => ({ answer: 'allow' }) }),
+      permissions: permissionsFromPromise({
+        check: () => ({ answer: 'allow', decidedBy: 'test' }),
+      }),
       journal,
     })
     const events: (HarnessEvent | SendFailed)[] = []
@@ -326,3 +330,36 @@ test('transient statuses', () => {
   expect([408, 409, 429, 500, 503].every(isRetryableStatus)).toBe(true)
   expect([400, 401, 403, 404, 422].some(isRetryableStatus)).toBe(false)
 })
+
+/** A provider that streams deltas without end, until the request is cancelled. */
+const endless = () => {
+  const delta = new TextEncoder().encode(
+    sse([{ type: 'response.output_text.delta', delta: 'more ' }]),
+  )
+  return new Response(new ReadableStream<Uint8Array>({ pull: (c) => c.enqueue(delta) }), {
+    headers: { 'content-type': 'text/event-stream' },
+  })
+}
+
+runSuite(
+  modelConformance('openResponsesModel', (scenario) => {
+    const answer = {
+      text: () =>
+        streamResponse([
+          { type: 'response.output_text.delta', delta: 'Hel' },
+          { type: 'response.output_text.delta', delta: 'lo.' },
+          completed([message('Hello.')]),
+        ]),
+      tool_call: () =>
+        streamResponse([
+          completed([
+            { type: 'function_call', call_id: 'k1', name: 'echo', arguments: '{"text":"hi"}' },
+          ]),
+        ]),
+      failure: () => new Response('{"error":{"message":"Bad request."}}', { status: 400 }),
+      endless,
+    }[scenario]
+    return model(fakeFetch([answer]).fetch)
+  }),
+  { describe, test },
+)
