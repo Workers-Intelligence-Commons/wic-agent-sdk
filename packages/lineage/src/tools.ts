@@ -155,20 +155,22 @@ function runCall(
       at,
       key: `lineage/${caller}/${callId}`,
     })
-  const spend = Effect.flatMap(placeOf(port, caller), (place) => port.spend(rootOf(place)))
+  // Keyed by the call, so that a call that runs again is not charged again.
+  const spend = Effect.flatMap(placeOf(port, caller), (place) =>
+    port.spend(rootOf(place), `lineage/${caller}/${callId}`),
+  )
   /**
-   * Opens the question that a question or a task waits on, then spends the budget for it, unless an
-   * earlier run under this call identifier opened it. The question comes first, so that a run cut
-   * between the two never spends twice; it may then not spend at all. `refusal` is what the call
-   * returns instead, with nothing left open.
+   * Spends the budget for a question or a task, then opens the question it waits on, unless an
+   * earlier run under this call identifier opened it. `refusal` is what the call returns instead,
+   * with nothing opened.
    */
-  const openThenSpend = (addressee: string) =>
+  const spendThenOpen = (addressee: string) =>
     Effect.gen(function* () {
-      if (yield* alreadyAsked) return undefined
-      yield* port.openQuestion({ asker: caller, callId, addressee, mode })
-      if (yield* spend) return undefined
-      yield* port.closeQuestion(caller, callId)
-      return refused(BUDGET_SPENT)
+      if (!(yield* spend)) return refused(BUDGET_SPENT)
+      if (!(yield* alreadyAsked)) {
+        yield* port.openQuestion({ asker: caller, callId, addressee, mode })
+      }
+      return undefined
     })
   const RUNNING: ToolRun = { type: 'running' }
   // A call that ran once returns what it returned then: the harness runs a call again when it could
@@ -205,7 +207,7 @@ function runCall(
             if (exists && !(yield* alreadyAsked)) {
               return refused(`The task of ${id} is already settled.`)
             }
-            const refusal = yield* openThenSpend(id)
+            const refusal = yield* spendThenOpen(id)
             if (refusal) return refusal
             // An earlier run that stopped midway left its question open: this run does the steps
             // it did not finish. A step that fails closes the question, so that nothing waits.
@@ -274,7 +276,7 @@ function runCall(
         return yield* once(
           Effect.gen(function* () {
             const target = yield* resolve(options, caller, call.conversation)
-            const refusal = yield* openThenSpend(target)
+            const refusal = yield* spendThenOpen(target)
             if (refusal) return refusal
             yield* tell(
               target,

@@ -37,6 +37,7 @@ export function memoryTree(budget: number) {
   const parents = new Map<string, string>()
   const children = new Map<string, string[]>()
   const left = new Map<string, number>()
+  const charged = new Set<string>()
   const stopped: string[] = []
   const created: string[] = []
   const queue: { conversationId: string; input: Input }[] = []
@@ -55,11 +56,13 @@ export function memoryTree(budget: number) {
       Effect.sync(() => void queue.push({ conversationId, input })),
     stop: (id) => Effect.sync(() => void stopped.push(id)),
     budgetLeft: (tree) => Effect.succeed(left.get(tree) ?? budget),
-    spend: (tree) =>
+    spend: (tree, key) =>
       Effect.sync(() => {
+        if (charged.has(`${tree} ${key}`)) return true
         const now = left.get(tree) ?? budget
         if (now <= 0) return false
         left.set(tree, now - 1)
+        charged.add(`${tree} ${key}`)
         return true
       }),
     openQuestion: (question) => Effect.sync(() => void questions.push(question)),

@@ -384,7 +384,7 @@ describe('conversations in a tree', () => {
     }
   })
 
-  test('a question or a task cut short at any step spends the budget at most once', async () => {
+  test('a question or a task cut short at any step spends the budget exactly once', async () => {
     const steps = ['openQuestion', 'spend', 'deliver', 'keepResult'] as const
     const asks = [
       [ASK, { conversation: 'a', question: 'Which file?' }, steps],
@@ -398,11 +398,33 @@ describe('conversations in a tree', () => {
         await cutShort(lineageTools({ port: cutBefore(tree.port, step) }).run(request))
         const again = await Effect.runPromise(lineageTools({ port: tree.port }).run(request))
         expect(again).toEqual({ type: 'running' })
-        expect(await Effect.runPromise(tree.port.budgetLeft('root'))).toBeGreaterThanOrEqual(9)
+        expect(await Effect.runPromise(tree.port.budgetLeft('root'))).toBe(9)
         expect(tree.questions()).toHaveLength(1)
         expect(tree.queue.length).toBeGreaterThan(0)
       }
     }
+  })
+
+  test('a message cut short at any step spends the budget exactly once', async () => {
+    for (const step of ['spend', 'deliver', 'keepResult'] as const) {
+      const tree = memoryTree(10)
+      tree.link('a', 'root')
+      const message = { conversation: 'a', text: 'Hi.' }
+      const request = runAt(SEND_MESSAGE, 'root', 'm1', message, '2026-01-01T00:00:10.000Z')
+      await cutShort(lineageTools({ port: cutBefore(tree.port, step) }).run(request))
+      await Effect.runPromise(lineageTools({ port: tree.port }).run(request))
+      expect(await Effect.runPromise(tree.port.budgetLeft('root'))).toBe(9)
+    }
+  })
+
+  test('the last message of a budget is not refused when its call runs again', async () => {
+    const tree = memoryTree(1)
+    tree.link('a', 'root')
+    const message = { conversation: 'a', text: 'Hi.' }
+    const request = runAt(SEND_MESSAGE, 'root', 'm1', message, '2026-01-01T00:00:10.000Z')
+    await cutShort(lineageTools({ port: cutBefore(tree.port, 'deliver') }).run(request))
+    const again = await Effect.runPromise(lineageTools({ port: tree.port }).run(request))
+    expect(again).toEqual({ type: 'done', output: [{ type: 'text', text: 'Delivered to a.' }] })
   })
 
   test('two equal messages of one turn both reach their target', async () => {

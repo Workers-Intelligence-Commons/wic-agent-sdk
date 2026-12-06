@@ -50,10 +50,12 @@ export type LineagePort = {
   /** Messages between agents the tree may still send; `tree` is the identifier of its root. */
   readonly budgetLeft: (tree: string) => Effect.Effect<number, LineageFailure>
   /**
-   * Takes one message from the tree's budget, atomically: `false` when none was left, and then
-   * nothing changes.
+   * Takes one message from the tree's budget for the charge named `key`, atomically, so that a call
+   * is charged exactly once: under a key already charged, it returns `true` and changes nothing.
+   * It returns `false` when no message was left, and then nothing changes and the key stays
+   * uncharged. Lineage gives each call its own key, made of the caller and the call identifier.
    */
-  readonly spend: (tree: string) => Effect.Effect<boolean, LineageFailure>
+  readonly spend: (tree: string, key: string) => Effect.Effect<boolean, LineageFailure>
   /** Keeps a question until it is closed. */
   readonly openQuestion: (question: Question) => Effect.Effect<void, LineageFailure>
   /**
