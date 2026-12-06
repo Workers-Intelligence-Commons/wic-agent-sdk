@@ -86,7 +86,8 @@ export type ToolsPort = {
   /**
    * The tools the conversation can reach. With a fixed tool list, the list read when the
    * conversation opens is the one presented for its whole life, so a partial listing at that
-   * moment leaves out the missing tools for good.
+   * moment fails the opening, and the next `send` lists again. In the open mode, a partial listing
+   * leaves out the missing tools of that listing only.
    */
   readonly list: (
     conversationId: string,

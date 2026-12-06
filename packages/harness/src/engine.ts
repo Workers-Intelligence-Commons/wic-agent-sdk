@@ -135,15 +135,32 @@ export const run = (
         for (const item of items) yield* emit({ type: 'item', item })
       })
 
+    /**
+     * The fixed tool list a conversation opens with. It is kept for the conversation's whole life,
+     * so a source that cannot be listed fails the opening, and the next `send` lists again.
+     */
+    const fixedTools = Effect.gen(function* () {
+      const listing = yield* tools.list(conversationId)
+      if ('failures' in listing && listing.failures[0]) {
+        return yield* Effect.fail(listing.failures[0])
+      }
+      return listedTools(listing)
+    })
+
+    const openingMode = input.opening?.toolMode ?? config.toolMode ?? 'fixed'
     const accepted = accept(
       state,
       input,
       {
         conversationId,
         freeText: input.opening?.freeText ?? config.freeText ?? 'direct',
-        toolMode: input.opening?.toolMode ?? config.toolMode ?? 'fixed',
+        toolMode: openingMode,
         instructions: config.instructions ?? '',
-        tools: !state.opened && opensConversation(input) ? yield* listTools() : [],
+        // The open mode lists its tools again at each call, so it needs none when it opens.
+        tools:
+          !state.opened && openingMode === 'fixed' && opensConversation(input)
+            ? yield* fixedTools
+            : [],
       },
       limitsOf(state.opened),
     )

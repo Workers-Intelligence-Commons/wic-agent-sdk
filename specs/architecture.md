@@ -104,7 +104,7 @@ A tool carries annotations, such as destructive or open world, which the permiss
 
 A conversation offers tools in two modes, which the application chooses when it creates the conversation. In the first mode, the application declares a fixed tool list, and that list is immutable for the life of the conversation. In the second mode, tools can be added later, by the application or by the model according to the context. The harness then presents two fixed tools, one that searches for a tool and returns its description, and one that calls a tool by name with its arguments. The tool list sent to the model stays the same in both modes, so the prompt cache holds with every provider.
 
-When the tools come from several sources, such as the application, MCP servers and skills, a source that cannot be listed is left out, and the harness reports it as a port failure while the others are presented. In the fixed mode, a source left out when the conversation opens stays out for the life of the conversation.
+When the tools come from several sources, such as the application, MCP servers and skills, a source that cannot be listed is left out in the open mode, and the harness reports it as a port failure while the others are presented. In the fixed mode, the list read when the conversation opens is kept for its whole life, so a source that cannot be listed then fails the opening: nothing is written, and the next input tries again.
 
 Some providers can load tools on demand natively, for example Anthropic with `defer_loading` and its tool search tool. Using that mechanism lives only in the adapter of that provider, which translates the two fixed tools into it. The harness knows at most one boolean about it.
 

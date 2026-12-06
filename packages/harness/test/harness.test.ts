@@ -1076,7 +1076,8 @@ describe('open tool mode, failures', () => {
         toolMode: 'open',
         tools: toolsFromPromise({
           list: () => {
-            if (++lists === 2) throw new ToolFailed({ message: 'registry down' })
+            // The open mode lists nothing when it opens: the first listing follows the response.
+            if (++lists === 1) throw new ToolFailed({ message: 'registry down' })
             return [echo]
           },
           run: async () => ({ type: 'done', output: [{ type: 'text', text: 'ok' }] }),
@@ -1310,17 +1311,42 @@ describe('combined tools', () => {
     expect(failure).toMatchObject({ _tag: 'ToolFailed', message: 'registry down' })
   })
 
-  test('a port whose listing fails is left out of the list and reported as a port failure', async () => {
+  test('in the fixed mode, a source that cannot be listed fails the opening, and the next send tries again', async () => {
+    let registryUp = false
+    const registry = toolsFromPromise({
+      list: () => {
+        if (!registryUp) throw new ToolFailed({ message: 'registry down' })
+        return [job]
+      },
+      run: async () => ({ type: 'done', output: [] }),
+    })
     const w = world({
-      model: (_, n) => (n === 0 ? call('k1', 'echo') : say('Done')),
-      options: { tools: combineTools(down, served) },
+      model: () => say('Done'),
+      options: { tools: combineTools(registry, served) },
+    })
+    const failed = await w.send(hello)
+    expect(failed).toEqual([
+      { type: 'failed', failure: new ToolFailed({ message: 'registry down' }) },
+    ])
+    expect(w.items()).toEqual([])
+    registryUp = true
+    const events = await w.send(hello)
+    expect(finalOf(events)).toEqual({ type: 'final', final: { type: 'done' } })
+    expect(w.requests[0]?.tools.map((t) => t.name)).toEqual(['job', 'echo'])
+  })
+
+  test('in the open mode, a source that cannot be listed is left out and reported', async () => {
+    const w = world({
+      model: (_, n) =>
+        n === 0 ? call('k1', 'call_tool', { name: 'echo', input: {} }) : say('Done'),
+      options: { tools: combineTools(down, served), toolMode: 'open' },
     })
     const events = await w.send(hello)
     expect(events).toContainEqual({
       type: 'port_failure',
       failure: new ToolFailed({ message: 'registry down' }),
     })
-    expect(w.requests[0]?.tools.map((t) => t.name)).toEqual(['echo'])
+    expect(textOf(last(w.items(), 'tool_result'))).toBe('served')
     expect(finalOf(events)).toEqual({ type: 'final', final: { type: 'done' } })
   })
 
