@@ -61,7 +61,7 @@ export function toolsConformance(
         },
       },
       {
-        name: 'runs a listed tool and returns its output or says it is running',
+        name: 'runs a listed tool and returns its output, says it is running, or asks',
         run: async () => {
           const setup = await make()
           const conversationId = setup.conversationId ?? 'c1'
@@ -86,8 +86,13 @@ export function toolsConformance(
               run.output.every(validPart),
               `the output is made of parts: ${JSON.stringify(run)}`,
             )
+          } else if (run.type === 'question') {
+            check(
+              run.question !== undefined,
+              `a question says what it asks: ${JSON.stringify(run)}`,
+            )
           } else {
-            checkEqual(run, { type: 'running' }, 'a run is done or running')
+            checkEqual(run, { type: 'running' }, 'a run is done, running or asking')
           }
         },
       },

@@ -11,11 +11,18 @@ export type CallState = {
   itemId: string
   /** `unchecked` until the permissions port answers. */
   permission: 'unchecked' | PermissionAnswer['answer']
-  /** Time of the last `pending` answer or `tool_running` item: a wait starts there. */
+  /**
+   * Time of the last `pending` answer, `tool_running` or `tool_question` item: a wait starts
+   * there.
+   */
   waitingSince?: string
   /** When a running background call fails, if its tool set a limit. */
   deadline?: string
   running: boolean
+  /** A question the tool asked, still waiting for its answer. */
+  asking?: { question: unknown; state?: unknown }
+  /** The last question the tool asked and the answer it got, for when the call runs again. */
+  answered?: { question: unknown; state?: unknown; answer: unknown }
   /** What the provider has received for the call. */
   result: 'none' | 'receipt' | 'final'
   /** Whether the outcome of a background call has arrived. */
@@ -110,6 +117,19 @@ function apply(state: State, item: Item): State {
         waitingSince: item.at,
         ...(item.deadline !== undefined ? { deadline: item.deadline } : {}),
       }))
+    case 'tool_question':
+      return updateCall(s, item.callId, (c) => ({
+        ...c,
+        asking: {
+          question: item.question,
+          ...(item.state !== undefined ? { state: item.state } : {}),
+        },
+        waitingSince: item.at,
+      }))
+    case 'tool_answer':
+      return updateCall(s, item.callId, ({ asking, ...c }) =>
+        asking ? { ...c, answered: { ...asking, answer: item.answer } } : { ...c },
+      )
     case 'tool_result':
       return updateCall(
         { ...s, needsAnswer: true, trust: item.trust ?? s.trust },

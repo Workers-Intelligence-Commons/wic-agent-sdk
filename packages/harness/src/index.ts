@@ -33,6 +33,7 @@ export type {
   PermissionRequest,
   PermissionsPort,
   ToolRequest,
+  ToolAnswered,
   ToolRun,
   ToolsPort,
 } from './ports.ts'

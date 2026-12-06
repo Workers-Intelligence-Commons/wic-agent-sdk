@@ -646,6 +646,76 @@ describe('pending permissions', () => {
   })
 })
 
+/** A tool that asks which folder before it saves, and saves in the folder it is told. */
+const asking = (request: ToolRequest): ToolRun =>
+  request.answered
+    ? {
+        type: 'done',
+        output: [{ type: 'text', text: `saved in ${String(request.answered.answer)}` }],
+      }
+    : { type: 'question', question: { text: 'Which folder?' }, state: { round: 1 } }
+
+describe('questions from a tool', () => {
+  test('a question ends the send waiting, and the answer runs the call again with it', async () => {
+    const w = world({ model: (_, n) => (n === 0 ? call('k1', 'echo') : say('Done')), tool: asking })
+    const first = await w.send(hello)
+    expect(kinds(written(first)).slice(-2)).toEqual(['permission', 'tool_question'])
+    expect(last(w.items(), 'tool_question')).toMatchObject({
+      callId: 'k1',
+      question: { text: 'Which folder?' },
+      state: { round: 1 },
+    })
+    expect(finalOf(first)).toEqual({ type: 'final', final: { type: 'waiting', callIds: ['k1'] } })
+    expect(w.requests).toHaveLength(1)
+
+    const answered = await w.send({ type: 'tool_answer', callId: 'k1', answer: 'taxes' })
+    expect(kinds(written(answered))).toEqual(['tool_answer', 'tool_result', 'text'])
+    expect(textOf(last(w.items(), 'tool_result'))).toBe('saved in taxes')
+    expect(w.runs.at(-1)?.answered).toEqual({
+      question: { text: 'Which folder?' },
+      state: { round: 1 },
+      answer: 'taxes',
+    })
+    // The permission was given once: the call runs again without asking it again.
+    expect(w.permissionRequests).toHaveLength(1)
+    expect(finalOf(answered)).toEqual({ type: 'final', final: { type: 'done' } })
+    expect(journalViolations(w.items())).toEqual([])
+  })
+
+  test('an answer to a call that asks nothing writes nothing, and an unknown call fails', async () => {
+    const w = world({ model: (_, n) => (n === 0 ? call('k1', 'echo') : say('Done')) })
+    await w.send(hello)
+    const before = w.items().length
+    const again = await w.send({ type: 'tool_answer', callId: 'k1', answer: 'taxes' })
+    expect(w.items()).toHaveLength(before)
+    expect(finalOf(again)).toEqual({ type: 'final', final: { type: 'done' } })
+    const unknown = await w.send({ type: 'tool_answer', callId: 'nope', answer: 'taxes' })
+    expect(unknown).toEqual([
+      { type: 'failed', failure: expect.objectContaining({ _tag: 'UnknownCall' }) },
+    ])
+  })
+
+  test('a question left without an answer fails at the wait limit', async () => {
+    const w = world({
+      model: (_, n) => (n === 0 ? call('k1', 'echo') : say('Gave up')),
+      tool: asking,
+      options: { limits: { waitMs: 60_000 } },
+    })
+    const first = await w.send(hello)
+    const asked = Date.parse(last(w.items(), 'tool_question')?.at ?? '')
+    const deadline = new Date(asked + 60_000).toISOString()
+    expect(finalOf(first)).toEqual({
+      type: 'final',
+      final: { type: 'deadline', at: deadline, callIds: ['k1'] },
+    })
+    await w.send({ type: 'timeout', at: deadline })
+    expect(last(w.items(), 'tool_result')).toMatchObject({ callId: 'k1', isError: true })
+    const late = await w.send({ type: 'tool_answer', callId: 'k1', answer: 'taxes' })
+    expect(kinds(written(late))).toEqual([])
+    expect(w.runs).toHaveLength(1)
+  })
+})
+
 describe('open tool mode', () => {
   test('search finds a tool, and call_tool asks permission for the tool it names', async () => {
     const w = world({

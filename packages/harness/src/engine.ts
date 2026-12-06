@@ -276,6 +276,7 @@ export const run = (
               input: target.input,
               mode: call.mode,
               at,
+              ...(call.answered ? { answered: call.answered } : {}),
             })
           }).pipe(Effect.catch((failure) => Effect.succeed(failure)))
           if ('_tag' in outcome) {
@@ -285,6 +286,20 @@ export const run = (
               record(
                 state,
                 { type: 'tool_done', callId: call.callId, output, isError: true, at },
+                limits,
+              ),
+            )
+          } else if (outcome.type === 'question') {
+            yield* write(
+              record(
+                state,
+                {
+                  type: 'tool_question',
+                  callId: call.callId,
+                  question: outcome.question,
+                  ...(outcome.state !== undefined ? { state: outcome.state } : {}),
+                  at,
+                },
                 limits,
               ),
             )

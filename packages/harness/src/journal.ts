@@ -146,6 +146,15 @@ export type ItemBody =
    */
   | { kind: 'tool_running'; callId: string; deadline?: string }
   /**
+   * The tool needs an answer before it can finish, as when an MCP server asks the person a
+   * question. `question` is the tool's own data, which the application brings to whoever answers;
+   * `state` is kept for the tool alone. The call waits for a `tool_answer` input, like a pending
+   * permission waits for its decision.
+   */
+  | { kind: 'tool_question'; callId: string; question: unknown; state?: unknown }
+  /** The answer to the call's last question. The call runs again with it. */
+  | { kind: 'tool_answer'; callId: string; answer: unknown }
+  /**
    * What the provider receives for a call: the result of an awaited call, or the receipt of a
    * background one. `trust` is that of whoever produced the result, when the input named it.
    */

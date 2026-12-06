@@ -67,10 +67,23 @@ export type ToolRequest = {
   mode: CallMode
   /** Time of the input being handled. */
   at: string
+  /** When the call runs again after a question it asked was answered: that question and answer. */
+  answered?: ToolAnswered
 }
 
-/** `running`: the outcome arrives later, as an input to `send`. */
-export type ToolRun = { type: 'done'; output: Part[]; isError?: boolean } | { type: 'running' }
+/** A question a call asked, the state its tool kept with it, and the answer that came. */
+export type ToolAnswered = { question: unknown; state?: unknown; answer: unknown }
+
+/**
+ * `running`: the outcome arrives later, as an input to `send`. `question`: the tool needs an
+ * answer before it can finish; the harness writes the question, the call waits for a `tool_answer`
+ * input, and then runs again with `answered`. `question` and `state` must be JSON, because the
+ * journal keeps them.
+ */
+export type ToolRun =
+  | { type: 'done'; output: Part[]; isError?: boolean }
+  | { type: 'running' }
+  | { type: 'question'; question: unknown; state?: unknown }
 
 /**
  * A listing that leaves out the tools of the sources that could not be listed, each named by its
@@ -93,7 +106,8 @@ export type ToolsPort = {
     conversationId: string,
   ) => Effect.Effect<readonly ToolSpec[] | PartialToolList, ToolFailure>
   /**
-   * Runs a call, at least once. The harness records the outcome only after `run` returns, so when
+   * Runs a call, at least once. A call that asked a question runs again, under the same `callId`,
+   * once the answer arrives. The harness records the outcome only after `run` returns, so when
    * that record cannot be written, for example on a journal conflict or a Worker stopped mid-call,
    * a later `send` runs the call again under the same `callId`. The `callId` is the idempotency
    * key: a tool whose effect must not happen twice recognizes a `callId` it already ran and returns

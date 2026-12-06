@@ -14,7 +14,11 @@ export type JournalViolation =
   | { _tag: 'ReceiptForAwaitedCall'; callId: string }
   | { _tag: 'OutcomeWithoutReceipt'; callId: string }
   | { _tag: 'SeveralOutcomes'; callId: string }
-  | { _tag: 'ItemWithoutCall'; kind: 'permission' | 'tool_running'; callId: string }
+  | {
+      _tag: 'ItemWithoutCall'
+      kind: 'permission' | 'tool_running' | 'tool_question' | 'tool_answer'
+      callId: string
+    }
 
 /** Broken journal invariants; an empty list means a valid journal. */
 export function journalViolations(items: readonly Item[]): JournalViolation[] {
@@ -59,6 +63,8 @@ export function journalViolations(items: readonly Item[]): JournalViolation[] {
       }
       case 'permission':
       case 'tool_running':
+      case 'tool_question':
+      case 'tool_answer':
         if (!calls.has(item.callId)) {
           out.push({ _tag: 'ItemWithoutCall', kind: item.kind, callId: item.callId })
         }

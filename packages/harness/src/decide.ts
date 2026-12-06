@@ -48,6 +48,8 @@ export type InputBody =
       decision: { answer: 'allow' } | { answer: 'deny'; reason: string }
       decidedBy: string
     }
+  /** The answer to the question a call's tool asked; the call then runs again with it. */
+  | { type: 'tool_answer'; callId: string; answer: unknown }
   | { type: 'interrupt' }
   /** After a wake-up, a spent budget of model calls or a failed model call. */
   | { type: 'resume' }
@@ -131,6 +133,8 @@ export type Report = (
    * may run, from its tool's `backgroundLimitMs`.
    */
   | { type: 'tool_running'; callId: string; limitMs?: number }
+  /** The tool needs an answer before it can finish; the call waits for a `tool_answer` input. */
+  | { type: 'tool_question'; callId: string; question: unknown; state?: unknown }
   | { type: 'summary'; from: string; to: string; summary: string; usage?: ModelUsage | undefined }
 ) & { at: string }
 
@@ -345,6 +349,13 @@ export function accept(
       )
       break
     }
+    case 'tool_answer': {
+      const call = findCall(state, input.callId)
+      if (!call) return { failure: { _tag: 'UnknownCall', callId: input.callId } }
+      if (!call.asking || !isOpen(call)) break
+      w.add({ kind: 'tool_answer', callId: call.callId, answer: input.answer })
+      break
+    }
     case 'interrupt': {
       // A background call that already runs keeps running: its outcome may still arrive.
       const stopped = state.calls.filter((c) => isOpen(c) && !(c.result === 'receipt' && c.running))
@@ -484,6 +495,18 @@ export function record(state: State, report: Report, limits: Limits = {}): Item[
       }
       break
     }
+    case 'tool_question': {
+      const call = findCall(state, report.callId)
+      if (call?.permission === 'allow' && !call.asking && isOpen(call)) {
+        w.add({
+          kind: 'tool_question',
+          callId: call.callId,
+          question: report.question,
+          ...(report.state !== undefined ? { state: report.state } : {}),
+        })
+      }
+      break
+    }
     case 'summary':
       w.add({
         kind: 'compacted',
@@ -506,7 +529,8 @@ function reasoningOf(state: State): ReasoningLevel | undefined {
 /**
  * When an open call fails for lack of an outcome, in milliseconds, or undefined. A running
  * background call has the deadline its tool set; any other call that waits, for a permission
- * decision or for an awaited outcome, has `waitMs` from the start of its wait.
+ * decision, an answer to its question or an awaited outcome, has `waitMs` from the start of its
+ * wait.
  */
 function deadlineOf(call: CallState, limits: Limits): number | undefined {
   if (call.mode === 'background' && call.result === 'receipt' && call.running) {
@@ -571,6 +595,7 @@ export function next(state: State, at: string, limits: Limits = {}, room?: numbe
     (c) =>
       c.permission === 'allow' &&
       !c.running &&
+      !c.asking &&
       !isSay(c) &&
       (c.mode === 'awaited' ? c.result === 'none' : c.result === 'receipt' && !c.outcome),
   )

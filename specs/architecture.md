@@ -55,7 +55,7 @@ The inputs form a closed list:
 - a message from the person;
 - context injected by the application, as system or as user, with its trust level. Context may also be written without starting a turn: it then reaches the model with the next call;
 - a message from another agent;
-- the outcome of an earlier tool call: its result, or the decision on its pending permission;
+- the outcome of an earlier tool call: its result, the decision on its pending permission, or the answer to a question its tool asked;
 - an interruption. It fails the calls that still wait, for a permission or an awaited outcome, and leaves running background calls running: their outcomes may still arrive, and the application cancels them if it wants;
 - a request to resume unfinished work, after a wake-up, after a turn that ran out of budget or after a failed model call. A resume starts no new work: to have an agent act on a wake-up, the application sends context;
 - a timeout, sent at or after the time of a deadline, which fails the calls that waited too long.
@@ -65,7 +65,7 @@ Every input carries the current time. A message, context or a message from anoth
 The output is a stream of the items written and the text as it streams. It ends with a final state that says what the harness waits for:
 
 - nothing, the task is done;
-- the outcome of given tool calls;
+- the outcome of given tool calls, a decision on their permission or an answer to their question;
 - a call back, because the work is not finished;
 - a deadline, after which the application sends a timeout input;
 - a decision from the application, because the last response of the turn and its results alone exceed the model's context (context exceeded).
@@ -96,7 +96,11 @@ When an awaited call lasts longer than a call to `send`, the harness writes its 
 
 A tool run happens at least once. The harness writes the outcome of a call after its tool returns, so when that write fails, for example on a journal conflict or a Worker stopped in the middle, a later `send` runs the call again under the same call identifier. The call identifier is the idempotency key: a tool whose effect must not happen twice recognizes a call identifier it already ran and returns what it returned then.
 
-A tool on a remote environment, a tool that an editor runs through ACP, a question to the person and a delegation to a sub-agent are all tool calls whose outcome arrives as an input, so the harness treats them the same way. The harness draws no line between tools that run on a server and tools that run on a client, and no tool talks to the person through a channel of its own. The one exception is MCP elicitation, where a server asks the person a question while its tool runs: the `./mcp` entry point takes a callback from the application, which brings the question to the person and returns the answer, and the tool run waits for it. The harness contract does not change.
+A tool on a remote environment, a tool that an editor runs through ACP, a question to the person and a delegation to a sub-agent are all tool calls whose outcome arrives as an input, so the harness treats them the same way. The harness draws no line between tools that run on a server and tools that run on a client, and no tool talks to the person through a channel of its own.
+
+A tool may need an answer before it can finish, as when an MCP server asks the person a question while its tool runs (MCP elicitation). The run then returns the question instead of a result. The harness writes it into the journal, and the call waits, like a call whose permission is pending, under the same wait limit. The application brings the question to whoever answers, and the answer arrives as an input. The harness writes it and runs the call again with the question and its answer, without checking its permission again. The question holds what the tool chooses, and a state that the tool alone reads back.
+
+The `./mcp` entry point asks this way when the application allows it. A server of the MCP revision 2026-07-28 asks by answering the call with `input_required`, and the entry point sends the answer on a new call, with the state the server gave, so the answer reaches the server over any connection, even after the process that held the first one ended. An older server asks through a request on the open connection while its call still runs, so its answer reaches it only while the application keeps that connection open; otherwise the call fails, and the model sees that failure as its result.
 
 A call that waits has a deadline. The wait limit, which the application sets, applies to a call waiting for a permission decision and to an awaited call waiting for its outcome. A background call that is running has its own deadline, which its tool declares, or none. Past its deadline, a call fails, and the model sees that failure as its outcome.
 
