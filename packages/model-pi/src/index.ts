@@ -6,7 +6,9 @@ import type {
   AssistantMessage,
   AssistantMessageEvent,
   Model,
+  ModelAuth,
   Provider,
+  ProviderEnv,
   SimpleStreamOptions,
   ThinkingLevel,
 } from '@earendil-works/pi-ai'
@@ -33,12 +35,24 @@ export type { PiOpaque, Target } from './context.ts'
 export { fromPiMessage, nativeToolLoading, opaqueProvider, toPiContext } from './context.ts'
 
 /** pi-ai APIs that cannot send their requests through a `fetch` the application gives. */
-const APIS_WITHOUT_FETCH: ReadonlySet<string> = new Set([
-  'google-generative-ai',
-  'google-vertex',
-  'bedrock-converse-stream',
-  'openai-codex-responses',
-])
+const APIS_WITHOUT_FETCH: ReadonlySet<string> = new Set(['bedrock-converse-stream'])
+
+/**
+ * pi-ai APIs that send through a given `fetch` only over HTTP streaming, because their default
+ * transport is a WebSocket the `fetch` cannot open.
+ */
+const APIS_WITH_WEBSOCKET: ReadonlySet<string> = new Set(['openai-codex-responses'])
+
+/**
+ * What a provider's credential gives a request: the fields of pi-ai's `ModelAuth`, which an OAuth
+ * sign-in's `toAuth` returns, and the provider values of pi-ai's `AuthResult.env`, such as a
+ * Cloudflare account. Every field is optional, as in pi-ai: GitHub Copilot gives a `baseUrl` with
+ * its token, Kimi Code gives a header instead of a key.
+ */
+export type PiAuth = ModelAuth & { env?: ProviderEnv }
+
+/** A provider's credential: an API key or subscription token alone, or a whole `PiAuth`. */
+export type PiCredential = string | PiAuth
 
 /** pi-ai request options the application may set; authentication and transport stay out. */
 export type PiRequestOptions = Omit<
@@ -63,13 +77,14 @@ export type PiModelOptions = {
   model: Model<Api>
   /**
    * The credential for a provider, read at the moment of each call and handed to pi-ai: an API
-   * key, or a subscription token such as an Anthropic OAuth token, which pi-ai recognizes. The
-   * application signs in, keeps and refreshes it; this adapter only passes it on.
+   * key, a subscription token such as an Anthropic OAuth token, which pi-ai recognizes, or what
+   * pi-ai's `toAuth` or `Models.getAuth` derive from a sign-in. The application signs in, keeps and
+   * refreshes it; this adapter only passes it on.
    */
-  credential: (provider: string) => string | Promise<string>
+  credential: (provider: string) => PiCredential | Promise<PiCredential>
   /**
-   * Sends every request to the provider, in place of the global `fetch`. The APIs that cannot use
-   * it (Google, Vertex, Bedrock, OpenAI Codex) are refused when it is given.
+   * Sends every request to the provider, in place of the global `fetch`. Bedrock, which cannot use
+   * it, is refused when it is given; OpenAI Codex then streams over HTTP instead of a WebSocket.
    */
   fetch?: typeof fetch
   /** Tokens the model accepts in one request; the model's context window by default. */
@@ -230,7 +245,7 @@ export function piModel(options: PiModelOptions): ModelPort {
             retryable: false,
           })
         }
-        const apiKey = yield* Effect.tryPromise({
+        const credential = yield* Effect.tryPromise({
           try: async () => options.credential(model.provider),
           catch: (cause) =>
             new ModelFailed({
@@ -238,20 +253,28 @@ export function piModel(options: PiModelOptions): ModelPort {
               retryable: false,
             }),
         })
+        const auth: PiAuth = typeof credential === 'string' ? { apiKey: credential } : credential
+        const { apiKey, headers, baseUrl, env } = auth
         const controller = new AbortController()
         yield* Effect.addFinalizer(() => Effect.sync(() => controller.abort()))
         const source = yield* Effect.try({
           try: () =>
             options.provider.streamSimple(
-              model,
+              // A credential's address, such as a GitHub Copilot account's, replaces the model's.
+              baseUrl ? { ...model, baseUrl } : model,
               normalizeContext(toPiContext(request, model, native)),
               {
                 ...options.request,
                 // The conversation is the unit whose prefix the provider can cache.
                 sessionId: request.conversationId,
-                apiKey,
+                ...(apiKey !== undefined ? { apiKey } : {}),
+                ...(headers ? { headers } : {}),
+                ...(env ? { env } : {}),
                 // The APIs that cannot take a fetch get none, and report no status.
                 ...(APIS_WITHOUT_FETCH.has(model.api) ? {} : { fetch: watched }),
+                ...(options.fetch && APIS_WITH_WEBSOCKET.has(model.api)
+                  ? { transport: 'sse' as const }
+                  : {}),
                 signal: controller.signal,
                 ...(reasoning ? { reasoning } : {}),
               },

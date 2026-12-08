@@ -9,6 +9,9 @@ import {
   type Message,
 } from '@earendil-works/pi-ai'
 import { anthropicProvider } from '@earendil-works/pi-ai/providers/anthropic'
+import { githubCopilotProvider } from '@earendil-works/pi-ai/providers/github-copilot'
+import { kimiCodingProvider } from '@earendil-works/pi-ai/providers/kimi-coding'
+import { openaiCodexProvider } from '@earendil-works/pi-ai/providers/openai-codex'
 import {
   type AssistantPart,
   CALL_TOOL,
@@ -192,7 +195,7 @@ describe('streaming through pi-ai', () => {
     const handle = fauxProvider()
     const model = piModel({
       provider: handle.provider,
-      model: { ...handle.getModel(), api: 'google-generative-ai' },
+      model: { ...handle.getModel(), api: 'bedrock-converse-stream' },
       credential: key,
       fetch: noFetch,
     })
@@ -207,7 +210,7 @@ describe('streaming through pi-ai', () => {
     handle.setResponses([fauxAssistantMessage([fauxText('Hello.')])])
     const model = piModel({
       provider: handle.provider,
-      model: { ...handle.getModel(), api: 'google-generative-ai' },
+      model: { ...handle.getModel(), api: 'bedrock-converse-stream' },
       credential: key,
     })
     const events = await collect(model.stream(request([message('Hi')])))
@@ -570,3 +573,86 @@ runSuite(
   }),
   { describe, test },
 )
+
+/** A `fetch` that records each request and answers it with `answer`. */
+function recording(answer: () => Response) {
+  const sent: { url: string; headers: Headers }[] = []
+  const fetchFake = Object.assign(
+    async (url: string | URL | Request, init?: RequestInit) => {
+      sent.push({ url: String(url), headers: new Headers(init?.headers) })
+      return answer()
+    },
+    { preconnect: () => {} },
+  ) as typeof fetch
+  return { sent, fetch: fetchFake }
+}
+
+describe('subscriptions signed in through pi-ai', () => {
+  const signedIn = { type: 'oauth', refresh: 'r', expires: 0 } as const
+
+  test('a GitHub Copilot sign-in sends to the address its token names, with the token', async () => {
+    const provider = githubCopilotProvider()
+    const model = provider.getModels().find((m) => m.api === 'anthropic-messages')
+    if (!model || !provider.auth.oauth) throw new Error('pi-ai lists no Copilot Claude model.')
+    const oauth = provider.auth.oauth
+    const access = 'tid=1;proxy-ep=proxy.business.githubcopilot.com;exp=1'
+    const { sent, fetch: fetchFake } = recording(() => anthropicAnswer('Hi.'))
+    const port = piModel({
+      provider,
+      model,
+      credential: () => oauth.toAuth({ ...signedIn, access }),
+      fetch: fetchFake,
+    })
+    await collect(port.stream(request([message('Hi')])))
+    expect(new URL(sent[0]?.url ?? '').host).toBe('api.business.githubcopilot.com')
+    expect(sent[0]?.headers.get('authorization')).toBe(`Bearer ${access}`)
+  })
+
+  test('a Kimi Code sign-in, which gives a header and no key, signs the request with it', async () => {
+    const provider = kimiCodingProvider()
+    const model = provider.getModels()[0]
+    if (!model || !provider.auth.oauth) throw new Error('pi-ai lists no Kimi Code model.')
+    const oauth = provider.auth.oauth
+    const { sent, fetch: fetchFake } = recording(() => refusal(400, 'invalid_request_error'))
+    const port = piModel({
+      provider,
+      model,
+      credential: () => oauth.toAuth({ ...signedIn, access: 'kimi-access' }),
+      fetch: fetchFake,
+    })
+    await failureOf(port)
+    expect(sent[0]?.headers.get('authorization')).toBe('Bearer kimi-access')
+  })
+
+  test('OpenAI Codex sends through the given fetch, never over a WebSocket', async () => {
+    const provider = openaiCodexProvider()
+    const model = provider.getModels()[0]
+    if (!model) throw new Error('pi-ai lists no OpenAI Codex model.')
+    const sockets: unknown[] = []
+    const original = globalThis.WebSocket
+    // A WebSocket would leave the test for the real service, so one is recorded and refused.
+    globalThis.WebSocket = function refused(url: unknown) {
+      sockets.push(url)
+      throw new Error('No WebSocket in this test.')
+    } as unknown as typeof WebSocket
+    try {
+      const { sent, fetch: fetchFake } = recording(() => refusal(401, 'unauthorized'))
+      // A ChatGPT token names its account, which pi-ai reads before sending.
+      const payload = btoa(
+        JSON.stringify({ 'https://api.openai.com/auth': { chatgpt_account_id: 'acct-1' } }),
+      )
+      const port = piModel({
+        provider,
+        model,
+        credential: () => `header.${payload}.signature`,
+        fetch: fetchFake,
+      })
+      const failure = await failureOf(port)
+      expect(failure).toMatchObject({ _tag: 'ModelFailed', status: 401, retryable: false })
+      expect(sent.length).toBeGreaterThan(0)
+      expect(sockets).toEqual([])
+    } finally {
+      globalThis.WebSocket = original
+    }
+  })
+})

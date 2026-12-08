@@ -14,7 +14,6 @@ import type {
   ThinkingContent,
   Tool,
   ToolCall,
-  TSchema,
 } from '@earendil-works/pi-ai'
 import {
   type AssistantPart,
@@ -52,7 +51,7 @@ export const opaqueProvider = (model: Target) => `pi:${model.api}:${model.provid
  * Whether pi-ai sends tools added during a conversation through the provider's own mechanism,
  * without rewriting the start of the request. Without it, pi-ai would fold added tools into the
  * first message and break the prompt cache, so the adapter keeps `search_tools` and `call_tool`
- * as ordinary tools. The conditions mirror the ones each pi-ai 1.4 API module checks.
+ * as ordinary tools. The conditions mirror the ones each pi-ai 1.8 API module checks.
  */
 export function nativeToolLoading(model: Target): boolean {
   const compat = (model.compat ?? {}) as Record<string, unknown>
@@ -87,8 +86,9 @@ function content(parts: readonly Part[]): (TextContent | ImageContent)[] {
 const piTool = (tool: Pick<PresentedTool, 'name' | 'description' | 'inputSchema'>): Tool => ({
   name: tool.name,
   description: tool.description,
-  // pi-ai sends a TypeBox schema as the plain JSON Schema it is.
-  parameters: (typeof tool.inputSchema === 'object' ? tool.inputSchema : {}) as TSchema,
+  // pi-ai takes any JSON Schema object as the parameters.
+  parameters:
+    typeof tool.inputSchema === 'object' && tool.inputSchema !== null ? tool.inputSchema : {},
 })
 
 const isObject = (value: unknown): value is Record<string, unknown> =>

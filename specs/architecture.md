@@ -148,9 +148,9 @@ The harness knows the context size of the model it calls, from the model port, a
 
 The harness and its adapters never sign in: credentials come from the application. An adapter that reaches the network, a model adapter or an MCP connection, receives a `fetch` function from the application. That function adds the key, refreshes and replays an OAuth token, signs the request, or uses a client certificate.
 
-The pi-ai model adapter is the exception. Its library reaches some providers without a `fetch` it can be given, and recognizes a subscription sign-in, such as an Anthropic OAuth token, by the credential itself. So the application gives that adapter a function that returns the credential for a provider at the moment of each call, and the adapter hands it to the library; a `fetch` can still be given as well. The credential never goes through the harness core.
+The pi-ai model adapter is the exception. Its library reaches some providers without a `fetch` it can be given, and recognizes a subscription sign-in, such as an Anthropic OAuth token, by the credential itself. So the application gives that adapter a function that returns the credential for a provider at the moment of each call, and the adapter hands it to the library; a `fetch` can still be given as well. The credential is either a key or token alone, or what pi-ai derives from a sign-in: a key, headers, an address that replaces the model's, and provider values such as a Cloudflare account. A GitHub Copilot sign-in names its own address, and a Kimi Code sign-in gives a header instead of a key. The credential never goes through the harness core.
 
-Signing in, refreshing, redirections and consent belong to the application, whatever the method.
+Signing in, refreshing, redirections and consent belong to the application, whatever the method. For a subscription, the application can run the sign-in and the refresh that pi-ai offers for the provider, keep the credential they return, and hand the adapter what pi-ai derives from it.
 
 ### Permissions
 
