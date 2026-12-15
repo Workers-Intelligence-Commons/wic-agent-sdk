@@ -1,7 +1,7 @@
-// The prompt-cache rule, checked on what a provider receives: across a conversation, every model
-// request starts with the previous one, except across a compaction. The conversation goes through
-// every kind of input and call, and each request is also encoded with the Open Responses codec, so
-// the rule is checked on the provider's own format too.
+// The prompt-cache rule, checked on what the harness gives the model port: across a conversation,
+// every model request starts with the previous one, except across a compaction. The conversation
+// goes through every kind of input and call. The multi-provider package checks the same rule on
+// each provider format.
 
 import { describe, expect, test } from 'bun:test'
 import { Stream } from 'effect'
@@ -18,10 +18,6 @@ import {
   toolsFromPromise,
   type ToolSpec,
 } from '@workers-intelligence-commons/harness'
-import {
-  type OpenResponsesRequest,
-  toOpenResponsesRequest,
-} from '@workers-intelligence-commons/harness/codecs'
 import { rulesPermissions } from '@workers-intelligence-commons/harness/permissions'
 
 const tool = (name: string, modes: ToolSpec['modes'], annotations = {}): ToolSpec => ({
@@ -56,7 +52,7 @@ const isSummaryRequest = (request: ModelRequest) => {
   )
 }
 
-type Sent = { request: ModelRequest; body: OpenResponsesRequest; compactions: number }
+type Sent = { request: ModelRequest; compactions: number }
 
 function conversation(answers: AssistantPart[][], options: Partial<HarnessOptions> = {}) {
   const journal = memoryJournal()
@@ -70,10 +66,8 @@ function conversation(answers: AssistantPart[][], options: Partial<HarnessOption
       reasoningLevels: ['off', 'high'],
       stream: (request) =>
         Stream.suspend(() => {
-          const body = toOpenResponsesRequest(request, { model: 'm', provider: 'p' })
-          if ('_tag' in body) throw new Error(`tool name refused: ${body.name}`)
           const compactions = journal.items('c1').filter((i) => i.kind === 'compacted').length
-          sent.push({ request, body, compactions })
+          sent.push({ request, compactions })
           const parts = isSummaryRequest(request)
             ? [text(`SUMMARY ${compactions + 1}`)]
             : (answers[n++] ?? [text(long(n))])
@@ -121,15 +115,13 @@ function expectCacheRule(sent: readonly Sent[]) {
   for (let n = 1; n < sent.length; n++) {
     const before = sent[n - 1] as Sent
     const after = sent[n] as Sent
-    expect(after.body.instructions).toBe(before.body.instructions)
-    expect(after.body.tools).toEqual(before.body.tools)
+    expect(after.request.instructions).toBe(before.request.instructions)
     expect(after.request.tools).toEqual(before.request.tools)
     const acrossCompaction =
       isSummaryRequest(after.request) ||
       isSummaryRequest(before.request) ||
       after.compactions > before.compactions
     if (acrossCompaction) continue
-    expect(after.body.input.slice(0, before.body.input.length)).toEqual(before.body.input)
     expect(after.request.view.slice(0, before.request.view.length)).toEqual([
       ...before.request.view,
     ])
@@ -194,12 +186,13 @@ describe('prompt cache', () => {
     const compactions = items.filter((i) => i.kind === 'compacted').length
     expect(compactions).toBeGreaterThan(1)
     expect(c.sent.filter((s) => s.compactions === compactions).length).toBeGreaterThan(1)
-    // The opaque reasoning went back to its provider unchanged until it was compacted away.
-    expect(c.sent[1]?.body.input).toContainEqual({
-      type: 'reasoning',
-      summary: [],
-      encrypted_content: 'E1',
-    })
+    // The opaque reasoning goes back in the view unchanged until it is compacted away.
+    expect(c.sent[1]?.request.view).toContainEqual(
+      expect.objectContaining({
+        kind: 'reasoning',
+        opaque: { provider: 'p', data: { encrypted_content: 'E1' } },
+      }),
+    )
     expectCacheRule(c.sent)
   })
 
@@ -216,7 +209,11 @@ describe('prompt cache', () => {
     await c.send(message('Echo x'))
     await c.send(message('Again'))
     expect(c.sent.every((s) => s.request.toolSearch)).toBe(true)
-    expect(c.sent[0]?.body.tools?.map((t) => t.name)).toEqual(['search_tools', 'call_tool', 'say'])
+    expect(c.sent[0]?.request.tools.map((t) => t.name)).toEqual([
+      'search_tools',
+      'call_tool',
+      'say',
+    ])
     expectCacheRule(c.sent)
   })
 
@@ -224,7 +221,12 @@ describe('prompt cache', () => {
     const c = conversation([[text('Hi')]], { freeText: 'direct' })
     await c.send(message('Hello'))
     expect(c.sent[0]?.request.toolSearch).toBe(false)
-    expect(c.sent[0]?.body.tools?.map((t) => t.name)).toEqual(['echo', 'job', 'either', 'guarded'])
+    expect(c.sent[0]?.request.tools.map((t) => t.name)).toEqual([
+      'echo',
+      'job',
+      'either',
+      'guarded',
+    ])
   })
 })
 

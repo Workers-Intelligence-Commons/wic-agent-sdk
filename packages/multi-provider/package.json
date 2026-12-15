@@ -1,5 +1,5 @@
 {
-  "name": "@workers-intelligence-commons/model-pi",
+  "name": "@workers-intelligence-commons/multi-provider",
   "version": "0.0.0",
   "license": "Apache-2.0",
   "type": "module",
@@ -7,7 +7,6 @@
     ".": "./src/index.ts"
   },
   "dependencies": {
-    "@earendil-works/pi-ai": "1.8.0",
     "@workers-intelligence-commons/harness": "workspace:*",
     "effect": "4.2.0"
   },

@@ -8,9 +8,8 @@ All packages are published under the `@workers-intelligence-commons` scope.
 
 | Package          | What it does                                                                                                                          |
 | ---------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
-| `harness`        | The agent work: `send`, `replay`, permissions, MCP, skills, and the codecs to provider formats.                                       |
-| `model-pi`       | Model adapter for hosted providers, on the pi-ai library.                                                                             |
-| `model-compat`   | Model adapter for Open Responses services.                                                                                            |
+| `harness`        | The agent work: `send`, `replay`, permissions, MCP and skills.                                                                        |
+| `multi-provider` | Model adapter for the providers it describes as data, through Chat Completions, Responses, Anthropic Messages and Gemini.             |
 | `question-tools` | The `ask_user` tool, which asks the person a question.                                                                                |
 | `testing`        | Fake models, fake tools, and conformance tests for every port.                                                                        |
 | `lineage`        | A supervision tree of conversations: tools to create, stop, message and ask a conversation, with its permission rules and its budget. |

@@ -8,8 +8,7 @@
     "./mcp": "./src/mcp/index.ts",
     "./mcp/node": "./src/mcp/node.ts",
     "./skills": "./src/skills/index.ts",
-    "./permissions": "./src/permissions/index.ts",
-    "./codecs": "./src/codecs/index.ts"
+    "./permissions": "./src/permissions/index.ts"
   },
   "dependencies": {
     "@cfworker/json-schema": "4.1.8",

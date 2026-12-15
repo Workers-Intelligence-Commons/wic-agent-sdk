@@ -9,7 +9,6 @@ const entries: Record<string, string[]> = {
   '/mcp/node': ['stdioServer'],
   '/skills': ['skillsKit'],
   '/permissions': ['rulesPermissions', 'decidePermission'],
-  '/codecs': ['toTranscript', 'toOpenResponsesRequest'],
 }
 
 for (const [entry, names] of Object.entries(entries)) {

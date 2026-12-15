@@ -24,7 +24,7 @@ This repository holds the harness and its default implementations. The applicati
 
 ### One modular package
 
-The harness is one package, with one entry point per part, so that code which does not import a part does not load it. It holds the decision logic, `send` and `replay`, the permissions with a default implementation built from rules, MCP, skills and the codecs that turn the journal into provider formats. Launching a local MCP server over stdio depends on Node, so it has its own entry point. Its decision logic is pure TypeScript, while every side effect goes through a port whose adapter is written with Effect. An adapter written by someone else can still be a plain `async` function, and the harness wraps it itself, for example with `Effect.tryPromise`.
+The harness is one package, with one entry point per part, so that code which does not import a part does not load it. It holds the decision logic, `send` and `replay`, the permissions with a default implementation built from rules, MCP and skills. Launching a local MCP server over stdio depends on Node, so it has its own entry point. Its decision logic is pure TypeScript, while every side effect goes through a port whose adapter is written with Effect. An adapter written by someone else can still be a plain `async` function, and the harness wraps it itself, for example with `Effect.tryPromise`.
 
 The harness offers two entry points that do the same thing. One is written with Effect. The other uses promises and async iterables, and returns failures as tagged values instead of throwing them, for example `{ _tag: 'ModelFailed', … }`. Tests and checks keep the two aligned.
 
@@ -148,9 +148,19 @@ The harness knows the context size of the model it calls, from the model port, a
 
 The harness and its adapters never sign in: credentials come from the application. An adapter that reaches the network, a model adapter or an MCP connection, receives a `fetch` function from the application. That function adds the key, refreshes and replays an OAuth token, signs the request, or uses a client certificate.
 
-The pi-ai model adapter is the exception. Its library reaches some providers without a `fetch` it can be given, and recognizes a subscription sign-in, such as an Anthropic OAuth token, by the credential itself. So the application gives that adapter a function that returns the credential for a provider at the moment of each call, and the adapter hands it to the library; a `fetch` can still be given as well. The credential is either a key or token alone, or what pi-ai derives from a sign-in: a key, headers, an address that replaces the model's, and provider values such as a Cloudflare account. A GitHub Copilot sign-in names its own address, and a Kimi Code sign-in gives a header instead of a key. The credential never goes through the harness core.
+The multi-provider model adapter receives more than a `fetch`, because its description of each provider says where the credential goes, such as a header of its own. So the application gives that adapter a function that returns the provider's credential at the moment of each call. That credential is a key or a token, with the headers the provider asks for besides. The adapter puts the credential where the provider's API expects it. The credential never goes through the harness core.
 
-Signing in, refreshing, redirections and consent belong to the application, whatever the method. For a subscription, the application can run the sign-in and the refresh that pi-ai offers for the provider, keep the credential they return, and hand the adapter what pi-ai derives from it.
+Signing in, refreshing, redirections and consent belong to the application, whatever the method. The application registers its own clients with the providers whose sign-in it offers, runs those sign-ins, keeps the credentials they return and refreshes them. No package of the SDK signs in, refreshes or stores a credential.
+
+### Model providers
+
+The multi-provider adapter reaches the providers it describes through four model APIs, each written once: Chat Completions, Responses (which covers Open Responses), Anthropic Messages and Gemini. Each implementation turns the journal into the API's request, and turns the streamed answer back into the items, the text, the tool calls, the reasoning and the token counts the harness writes. A bug fixed in one implementation is fixed for every provider that speaks that API.
+
+A provider is a description in data, which the adapter holds or the application gives, for example for a model server that a person runs: its base address, the API each of its models speaks, where its credential goes, the headers it adds, the differences it has from the API it speaks, and where its list of models is. A provider that needs more than data adds a small function, which reads the context of the call. The application gives that context with each call, for example the identifier of the conversation, which a provider can ask for in a session header.
+
+The adapter also checks a credential with one light call, and lists the models a credential reaches, so an application can refuse a wrong key at once and show the models a person may pick.
+
+The adapter holds only the ways of reaching a provider that a provider's terms open to every application, or to every application of a kind the terms name, such as open-source applications that run where their user is, or coding agents. Each provider's description cites the page of the terms that allows its way, and the date that page was read. A way open only to a kind of application carries that condition, and stays off until the application turns it on, declaring that it meets the condition. A way that a provider approved for some applications by name stays out of the SDK, and the application that holds the approval describes it itself. The SDK does no work for a use that breaks a provider's terms.
 
 ### Permissions
 
@@ -181,9 +191,8 @@ The SDK is published under the Apache-2.0 license.
 | Package                     | Role                                                                                                                             |
 | --------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
 | **Harness**                 |                                                                                                                                  |
-| `harness`                   | The agent work: decision, `send`, `replay`, permissions, MCP, skills, codecs, `say`.                                             |
-| `model-pi`                  | Model adapter for hosted providers, on the pi-ai library, with their native mechanisms.                                          |
-| `model-compat`              | Model adapter for Open Responses services, such as wic-serving.                                                                  |
+| `harness`                   | The agent work: decision, `send`, `replay`, permissions, MCP, skills, `say`.                                                     |
+| `multi-provider`            | Model adapter for the providers it describes as data, through Chat Completions, Responses, Anthropic Messages and Gemini.        |
 | `question-tools`            | The `ask_user` tool, which asks the person a question.                                                                           |
 | `testing`                   | Fake models, fake tools, and conformance tests for every port. It uses only the public API of `harness`.                         |
 | **Default implementations** |                                                                                                                                  |

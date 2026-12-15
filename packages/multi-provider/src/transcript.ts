@@ -1,9 +1,7 @@
-// What the model reads of a request, in order, without the shape of any provider. Each codec turns
+// What the model reads of a request, in order, without the shape of any provider. Each model API turns
 // these entries into its format and keeps the handling of opaque data to itself.
 
-import type { Part, Trust } from '../journal.ts'
-import type { ModelRequest } from '../ports.ts'
-import type { ViewEntry } from '../view.ts'
+import type { ModelRequest, Part, Trust, ViewEntry } from '@workers-intelligence-commons/harness'
 
 export type TranscriptEntry =
   /** Read as speech addressed to the model: the person, injected context, another agent. */
