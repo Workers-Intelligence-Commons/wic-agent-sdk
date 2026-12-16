@@ -206,6 +206,7 @@ const RETRYABLE: ReadonlySet<string> = new Set([
   'overloaded_error',
   'api_error',
   'rate_limit_error',
+  'timeout_error',
 ])
 
 type Open =

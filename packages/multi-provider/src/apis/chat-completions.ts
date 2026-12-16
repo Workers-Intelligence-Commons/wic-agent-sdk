@@ -70,11 +70,14 @@ type AssistantEntry = Extract<
   { type: 'assistant_text' | 'reasoning' | 'tool_call' }
 >
 
-/** One response as one assistant message, with only the reasoning of this model. */
+/**
+ * One response as one assistant message, with only the reasoning of this model. A response that
+ * keeps nothing once another model's reasoning is left out sends no message.
+ */
 function assistantMessage(
   entries: AssistantEntry[],
   options: Pick<EncodeOptions, 'opaqueKey' | 'compat'>,
-): Message {
+): Message | undefined {
   const text: string[] = []
   const calls: ToolCall[] = []
   const reasoning: string[] = []
@@ -96,10 +99,12 @@ function assistantMessage(
       if (data.details) details.push(...data.details)
     }
   }
+  if (text.length + calls.length + reasoning.length + details.length === 0) return undefined
   const field = options.compat.reasoningField ?? 'reasoning_content'
   return {
     role: 'assistant',
-    content: text.length > 0 ? text.join('') : null,
+    // The API refuses a null content on a message without tool calls.
+    content: text.length > 0 ? text.join('') : calls.length > 0 ? null : '',
     ...(calls.length > 0 ? { tool_calls: calls } : {}),
     ...(reasoning.length > 0 ? { [field]: reasoning.join('') } : {}),
     ...(details.length > 0 ? { reasoning_details: details } : {}),
@@ -123,7 +128,8 @@ function messages(
   }
   let pending: AssistantEntry[] = []
   const flush = () => {
-    if (pending.length > 0) out.push(assistantMessage(pending, options))
+    const message = pending.length > 0 ? assistantMessage(pending, options) : undefined
+    if (message) out.push(message)
     pending = []
   }
   for (const entry of toTranscript(request)) {
@@ -300,7 +306,12 @@ export function createChatCompletionsDecoder(options: {
   const text = pieces()
   const reasoning = pieces()
   const details: unknown[] = []
-  const calls = new Map<number, { id: string; name: string; args: ReturnType<typeof pieces> }>()
+  // Calls in the order they started. A delta names its call by `index`; some servers send only
+  // the `id` of a new call, and nothing on the deltas that continue it.
+  type Call = { order: number; id: string; name: string; args: ReturnType<typeof pieces> }
+  const calls: Call[] = []
+  const byIndex = new Map<number, Call>()
+  const byId = new Map<string, Call>()
   let finish: string | undefined
   let usage: ModelUsage | undefined
   let finished = false
@@ -324,7 +335,7 @@ export function createChatCompletionsDecoder(options: {
       })
     }
     if (!text.empty) parts.push({ type: 'text', text: text.text })
-    for (const [, call] of [...calls.entries()].toSorted(([a], [b]) => a - b)) {
+    for (const call of calls.toSorted((a, b) => a.order - b.order)) {
       parts.push({
         type: 'tool_call',
         callId: call.id,
@@ -372,13 +383,21 @@ export function createChatCompletionsDecoder(options: {
         }
         if (delta.reasoning_details) details.push(...delta.reasoning_details)
         for (const call of delta.tool_calls ?? []) {
-          const index = call.index ?? 0
-          let into = calls.get(index)
+          let into =
+            call.index !== undefined
+              ? byIndex.get(call.index)
+              : call.id
+                ? byId.get(call.id)
+                : calls.at(-1)
           if (!into) {
-            into = { id: '', name: '', args: pieces() }
-            calls.set(index, into)
+            into = { order: call.index ?? calls.length, id: '', name: '', args: pieces() }
+            calls.push(into)
+            if (call.index !== undefined) byIndex.set(call.index, into)
           }
-          if (call.id) into.id = call.id
+          if (call.id) {
+            into.id = call.id
+            byId.set(call.id, into)
+          }
           if (call.function?.name) into.name += call.function.name
           into.args.add(call.function?.arguments)
         }
@@ -391,6 +410,7 @@ export function createChatCompletionsDecoder(options: {
               code: null,
               message: 'The provider failed mid-stream.',
               retryable: true,
+              ...(usage ? { usage } : {}),
             },
           ]
         }

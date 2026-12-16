@@ -857,6 +857,74 @@ describe('failures mid-stream', () => {
       }),
     )
   })
+
+  test('Anthropic: a timeout may succeed later', async () => {
+    const { fetch } = fakeFetch([
+      () =>
+        streamResponse(
+          sse([{ type: 'error', error: { type: 'timeout_error', message: 'Timed out' } }], true),
+        ),
+    ])
+    expect(failureOf(await run(on(anthropic, 'claude-opus-5-5', fetch)))).toEqual(
+      new ModelFailed({ message: 'Timed out', code: 'timeout_error', retryable: true }),
+    )
+  })
+
+  test('Responses: an error event with its code at the top level gives that code and message', async () => {
+    const { fetch } = fakeFetch([
+      answer([{ type: 'error', code: 'rate_limit_exceeded', message: 'Slow down', param: null }]),
+    ])
+    expect(failureOf(await run(port({ fetch }), empty))).toEqual(
+      new ModelFailed({ message: 'Slow down', code: 'rate_limit_exceeded', retryable: true }),
+    )
+  })
+
+  test('Chat Completions: a response that finishes on an error still counts its tokens', async () => {
+    const { fetch } = fakeFetch([
+      () =>
+        streamResponse(
+          sse([
+            { choices: [{ index: 0, delta: { content: 'Par' }, finish_reason: null }] },
+            { choices: [], usage: { prompt_tokens: 20, completion_tokens: 4 } },
+            { choices: [{ index: 0, delta: { content: '' }, finish_reason: 'error' }] },
+          ]),
+        ),
+    ])
+    const { events, exit } = await runAll(on(openrouter, 'x-ai/grok-4.7', fetch))
+    expect(failureOf(exit)).toBeInstanceOf(ModelFailed)
+    expect(events).toContainEqual({
+      type: 'usage',
+      usage: { input: 20, output: 4, cacheRead: 0, cacheWrite: 0 },
+    })
+  })
+})
+
+/** A Chat Completions chunk that carries pieces of tool calls. */
+const call = (tool_calls: unknown[], finish: string | null = null) => ({
+  choices: [{ index: 0, delta: { tool_calls }, finish_reason: finish }],
+})
+
+describe('Chat Completions tool calls', () => {
+  test('parallel calls that arrive without an index stay apart, keyed by their id', async () => {
+    const { fetch } = fakeFetch([
+      () =>
+        streamResponse(
+          sse([
+            call([{ id: 'k1', type: 'function', function: { name: 'read', arguments: '' } }]),
+            call([{ function: { arguments: '{"p":1}' } }]),
+            call([{ id: 'k2', type: 'function', function: { name: 'read', arguments: '{"p"' } }]),
+            call([{ function: { arguments: ':2}' } }]),
+            call([], 'tool_calls'),
+            '[DONE]',
+          ]),
+        ),
+    ])
+    const events = valueOf(await run(on(openrouter, 'x-ai/grok-4.7', fetch)))
+    expect(events.filter((e) => e.type === 'part')).toEqual([
+      { type: 'part', part: { type: 'tool_call', callId: 'k1', tool: 'read', input: { p: 1 } } },
+      { type: 'part', part: { type: 'tool_call', callId: 'k2', tool: 'read', input: { p: 2 } } },
+    ])
+  })
 })
 
 /** The view entries the harness writes for the parts of a response. */
@@ -1076,6 +1144,47 @@ describe('opaque reasoning', () => {
       reasoning_details: [{ type: 'reasoning.encrypted', data: 'ENC', index: 0 }],
     })
     expect(messages[3]).toEqual({ role: 'tool', tool_call_id: 'k1', content: 'hi' })
+  })
+
+  test('Chat Completions: a turn of another model’s reasoning alone is not sent', async () => {
+    const { fetch, calls } = fakeFetch([chatCompletions('text', true)])
+    const view: ViewEntry[] = [
+      ...request.view,
+      {
+        id: 'r',
+        at,
+        kind: 'reasoning',
+        opaque: {
+          provider: 'anthropic:anthropic-messages:claude-opus-5-5',
+          data: { block: { type: 'thinking', thinking: 'x', signature: 's' } },
+        },
+      },
+      { id: 'm2', at, kind: 'message', parts: [{ type: 'text', text: 'And?' }] },
+    ]
+    await run(on(openrouter, 'x-ai/grok-4.7', fetch), { ...request, view })
+    expect(bodyOf(calls[0]!).messages).toEqual([
+      { role: 'system', content: 'Be brief.' },
+      { role: 'user', content: 'Hello' },
+      { role: 'user', content: 'And?' },
+    ])
+  })
+
+  test('Chat Completions: a turn of this model’s reasoning alone goes with empty content', async () => {
+    const { fetch, calls } = fakeFetch([chatCompletions('text', true)])
+    const view: ViewEntry[] = [
+      ...request.view,
+      {
+        id: 'r',
+        at,
+        kind: 'reasoning',
+        text: 'Hmm.',
+        opaque: { provider: 'openrouter:chat-completions:x-ai/grok-4.7', data: { text: 'Hmm.' } },
+      },
+      { id: 'm2', at, kind: 'message', parts: [{ type: 'text', text: 'And?' }] },
+    ]
+    await run(on(openrouter, 'x-ai/grok-4.7', fetch), { ...request, view })
+    const messages = bodyOf(calls[0]!).messages as Record<string, unknown>[]
+    expect(messages[2]).toEqual({ role: 'assistant', content: '', reasoning: 'Hmm.' })
   })
 })
 

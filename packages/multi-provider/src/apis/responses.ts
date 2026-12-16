@@ -290,6 +290,10 @@ export function createResponsesDecoder(options: { opaqueKey: string }): Decoder 
           incomplete_details?: { reason?: string } | null
           usage?: ResponseUsage | null
         }
+        // OpenAI and Open Responses put `code` and `message` on the event itself; some servers
+        // nest them in `error`.
+        code?: string | null
+        message?: string
         error?: { code?: string | null; message?: string }
       }
       switch (e.type) {
@@ -327,7 +331,9 @@ export function createResponsesDecoder(options: { opaqueKey: string }): Decoder 
           ]
         case 'error':
           finished = true
-          return [failed(e.error?.code, e.error?.message ?? 'Provider error.')]
+          return [
+            failed(e.code ?? e.error?.code, e.message ?? e.error?.message ?? 'Provider error.'),
+          ]
         default:
           return []
       }
