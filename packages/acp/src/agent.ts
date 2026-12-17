@@ -45,11 +45,12 @@ export type AcpSessions = {
 
 export type AcpAgentOptions = {
   /**
-   * The source of the sessions, once the editor has said what it offers, at `initialize`. For a
-   * harness in this process, its tools usually combine the application's own, `editorToolsPort`
-   * over the tools it routes to the editor, and, for questions, `askUserTools`.
+   * The source of the sessions, once the editor has said what it offers and, if it does, who it
+   * is, at `initialize`. For a harness in this process, its tools usually combine the
+   * application's own, `editorToolsPort` over the tools it routes to the editor, and, for
+   * questions, `askUserTools`.
    */
-  sessions: (editor: EditorCapabilities) => AcpSessions
+  sessions: (editor: EditorCapabilities, info: EditorInfo | undefined) => AcpSessions
   /**
    * The application's tools that the editor carries out, by name. A call to one of them runs on
    * the editor when the editor offers its operation; otherwise it is left to the application.
@@ -61,6 +62,12 @@ export type AcpAgentOptions = {
   newConversationId: (session: { cwd: string }) => string
   agentInfo?: { name: string; version: string }
 }
+
+/**
+ * The name and version the editor gives for itself at `initialize`. The editor chooses them: they
+ * tell editors apart, and prove nothing.
+ */
+export type EditorInfo = { name: string; version: string }
 
 /** Who a decision taken in the editor is recorded as coming from. */
 export const EDITOR_DECIDER = 'editor'
@@ -400,7 +407,11 @@ export function acpAgent(options: AcpAgentOptions): acp.AgentApp {
     .agent({ name: options.agentInfo?.name ?? 'wic-agent' })
     .onRequest('initialize', ({ params }) => {
       capabilities = capabilitiesOf(params.clientCapabilities)
-      source = options.sessions(capabilities)
+      const info = params.clientInfo
+      source = options.sessions(
+        capabilities,
+        info ? { name: info.name, version: info.version } : undefined,
+      )
       return {
         protocolVersion: acp.PROTOCOL_VERSION,
         agentCapabilities: {

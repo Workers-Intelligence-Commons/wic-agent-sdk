@@ -335,6 +335,43 @@ describe('tools routed to the editor', () => {
   })
 })
 
+/** What the application is told of the editor, once the editor sends `initialize` with `params`. */
+async function toldOf(params: Partial<acp.InitializeRequest>) {
+  let told: unknown[] = []
+  const agent = acpAgent({
+    sessions: (...given) => {
+      told = given
+      return { send: async function* () {}, replay: async () => replay([]) }
+    },
+    now: () => '2026-01-01T00:00:00.000Z',
+    newConversationId: () => 'c1',
+  })
+  await acp
+    .client()
+    .connectWith(agent, (ctx) =>
+      ctx.request('initialize', { protocolVersion: acp.PROTOCOL_VERSION, ...params }),
+    )
+  return told
+}
+
+describe('the editor', () => {
+  test('the application learns the name and version the editor gives for itself', async () => {
+    const told = await toldOf({
+      clientCapabilities: { fs: { readTextFile: true } },
+      clientInfo: { name: 'Zed', title: 'Zed Editor', version: '1.0.0' },
+    })
+    expect(told).toEqual([
+      { readTextFile: true, writeTextFile: false, terminal: false, forms: false },
+      { name: 'Zed', version: '1.0.0' },
+    ])
+  })
+
+  test('an editor that gives no information about itself is told as none', async () => {
+    const told = await toldOf({})
+    expect(told[1]).toBeUndefined()
+  })
+})
+
 /** An editor that answers every permission request with `optionId`. */
 const refused = (optionId: string) =>
   setup({

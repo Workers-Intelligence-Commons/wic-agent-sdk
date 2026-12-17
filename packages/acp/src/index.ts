@@ -2,7 +2,7 @@
 // launches. This entry point uses only web-standard APIs; `./node` connects the agent to standard
 // input and output.
 
-export type { AcpAgentOptions, AcpSessions } from './agent.ts'
+export type { AcpAgentOptions, AcpSessions, EditorInfo } from './agent.ts'
 export { acpAgent, capabilitiesOf, EDITOR_DECIDER } from './agent.ts'
 export type {
   EditorCall,
