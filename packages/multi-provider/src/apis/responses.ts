@@ -1,12 +1,28 @@
-// Conversion between a model request and the Open Responses specification, version 2026-04-24
-// (https://www.openresponses.org/specification): request to body, stream events to model events.
-// The provider keeps no state: each body carries `store: false` and the whole view, never
-// `previous_response_id`.
+// The Responses API, as OpenAI and xAI serve it and as the Open Responses specification, version
+// 2026-04-24 (https://www.openresponses.org/specification), describes it: request to body, stream
+// events to chunks. The provider keeps no state: each body carries `store: false` and the whole
+// view, never `previous_response_id`.
 
-import type { AssistantPart } from '../decide.ts'
-import type { ModelUsage, Part, PresentedTool, ReasoningLevel } from '../journal.ts'
-import type { ModelEvent, ModelRequest } from '../ports.ts'
-import { toTranscript, type TranscriptEntry } from './transcript.ts'
+import type {
+  AssistantPart,
+  ModelRequest,
+  ModelUsage,
+  Part,
+  PresentedTool,
+} from '@workers-intelligence-commons/harness'
+
+import { toTranscript, type TranscriptEntry } from '../transcript.ts'
+import type { Compat } from '../types.ts'
+import {
+  type Chunk,
+  type CutReason,
+  type Decoder,
+  effortOf,
+  type EncodeOptions,
+  type ModelApi,
+  parseArguments,
+  type ToolNameRefused,
+} from './api.ts'
 
 type InputContent =
   | { type: 'input_text'; text: string }
@@ -32,20 +48,7 @@ export type FunctionTool = {
   strict: false
 }
 
-export type ReasoningEffort = 'none' | 'low' | 'medium' | 'high' | 'xhigh'
-
-/** Effort sent for each level: the API has no `minimal` nor `max`, so the nearest level stands in. */
-export const EFFORTS: Record<ReasoningLevel, ReasoningEffort> = {
-  off: 'none',
-  minimal: 'low',
-  low: 'low',
-  medium: 'medium',
-  high: 'high',
-  xhigh: 'xhigh',
-  max: 'xhigh',
-}
-
-export type OpenResponsesRequest = {
+export type ResponsesRequest = {
   model: string
   input: InputItem[]
   instructions?: string
@@ -53,17 +56,8 @@ export type OpenResponsesRequest = {
   stream: true
   store: false
   include: ['reasoning.encrypted_content']
-  reasoning?: { effort?: ReasoningEffort; summary?: 'concise' | 'detailed' | 'auto' }
+  reasoning?: { effort?: string; summary?: 'concise' | 'detailed' | 'auto' }
   max_output_tokens?: number
-  temperature?: number
-}
-
-export type RequestOptions = {
-  model: string
-  /** Written into opaque reasoning data, which goes back only to the provider that produced it. */
-  provider: string
-  reasoning?: OpenResponsesRequest['reasoning']
-  maxOutputTokens?: number
   temperature?: number
 }
 
@@ -73,9 +67,7 @@ export type ReasoningOpaque = {
   summary?: { type: 'summary_text'; text: string }[]
 }
 
-/** A tool whose name the specification refuses: letters, digits, `_` and `-`, 64 at most. */
-export type ToolNameRefused = { readonly _tag: 'ToolNameRefused'; readonly name: string }
-
+/** Letters, digits, `_` and `-`, 64 at most: the tool names the specification accepts. */
 const TOOL_NAME = /^[a-zA-Z0-9_-]{1,64}$/
 
 const content = (parts: Part[]): InputContent[] =>
@@ -95,7 +87,7 @@ const functionTool = (tool: PresentedTool): FunctionTool => ({
   strict: false,
 })
 
-function inputItem(entry: TranscriptEntry, provider: string): InputItem | undefined {
+function inputItem(entry: TranscriptEntry, opaqueKey: string): InputItem | undefined {
   switch (entry.type) {
     case 'user':
     case 'developer':
@@ -107,7 +99,7 @@ function inputItem(entry: TranscriptEntry, provider: string): InputItem | undefi
         content: [{ type: 'output_text', text: entry.text }],
       }
     case 'reasoning': {
-      const data = (entry.opaque?.provider === provider ? entry.opaque.data : undefined) as
+      const data = (entry.opaque?.provider === opaqueKey ? entry.opaque.data : undefined) as
         | ReasoningOpaque
         | undefined
       if (data?.encrypted_content === undefined && (data?.summary?.length ?? 0) === 0) return
@@ -131,30 +123,35 @@ function inputItem(entry: TranscriptEntry, provider: string): InputItem | undefi
   }
 }
 
-/** The body of an Open Responses request, or the first tool name the specification refuses. */
-export function toOpenResponsesRequest(
+/** The body of a Responses request, or the first tool name the specification refuses. */
+export function toResponsesRequest(
   request: ModelRequest,
-  options: RequestOptions,
-): OpenResponsesRequest | ToolNameRefused {
+  options: Pick<
+    EncodeOptions,
+    'opaqueKey' | 'compat' | 'reasoning' | 'maxOutputTokens' | 'temperature'
+  > & { model: { id: string } },
+): ResponsesRequest | ToolNameRefused {
   const refused = request.tools.find((t) => !TOOL_NAME.test(t.name))
   if (refused) return { _tag: 'ToolNameRefused', name: refused.name }
   const input = toTranscript(request).flatMap((entry) => {
-    const item = inputItem(entry, options.provider)
+    const item = inputItem(entry, options.opaqueKey)
     return item ? [item] : []
   })
-  // The level of the request replaces the effort of the options and keeps their summary setting.
-  const reasoning = request.reasoning
-    ? { ...options.reasoning, effort: EFFORTS[request.reasoning] }
-    : options.reasoning
+  const level = request.reasoning ?? options.reasoning
+  const summary = options.compat.reasoningSummary
+  const reasoning = {
+    ...(level ? { effort: effortOf(level) } : {}),
+    ...(summary ? { summary } : {}),
+  }
   return {
-    model: options.model,
+    model: options.model.id,
     input,
     ...(request.instructions ? { instructions: request.instructions } : {}),
     ...(request.tools.length > 0 ? { tools: request.tools.map(functionTool) } : {}),
     stream: true,
     store: false,
     include: ['reasoning.encrypted_content'],
-    ...(reasoning ? { reasoning } : {}),
+    ...(Object.keys(reasoning).length > 0 ? { reasoning } : {}),
     ...(options.maxOutputTokens !== undefined
       ? { max_output_tokens: options.maxOutputTokens }
       : {}),
@@ -168,7 +165,7 @@ type ResponseUsage = {
   input_tokens_details?: { cached_tokens?: number; cache_write_tokens?: number }
 }
 
-/** Open Responses counts the cached tokens inside `input_tokens`. */
+/** Responses counts the cached tokens inside `input_tokens`. */
 function toUsage(usage: ResponseUsage | null | undefined): ModelUsage | undefined {
   if (!usage) return undefined
   const cacheRead = usage.input_tokens_details?.cached_tokens ?? 0
@@ -181,15 +178,6 @@ function toUsage(usage: ResponseUsage | null | undefined): ModelUsage | undefine
   }
 }
 
-/**
- * What one stream event decodes to. A finished response gives its parts as `part` events, then
- * `done`; `incomplete` names why the provider stopped early.
- */
-export type OpenResponsesChunk =
-  | ModelEvent
-  | { type: 'done'; incomplete?: string; usage?: ModelUsage }
-  | { type: 'failed'; code: string | null; message: string; usage?: ModelUsage }
-
 type OutputItem = {
   type?: string
   id?: string
@@ -201,17 +189,7 @@ type OutputItem = {
   encrypted_content?: string
 }
 
-function parseArguments(raw: string | undefined): unknown {
-  if (raw === undefined || raw === '') return {}
-  try {
-    return JSON.parse(raw)
-  } catch {
-    // Arguments that are not JSON stay as text, and the tool reports the error to the model.
-    return raw
-  }
-}
-
-function toPart(item: OutputItem, provider: string): AssistantPart | undefined {
+function toPart(item: OutputItem, opaqueKey: string): AssistantPart | undefined {
   switch (item.type) {
     case 'message': {
       const t = (item.content ?? [])
@@ -235,7 +213,9 @@ function toPart(item: OutputItem, provider: string): AssistantPart | undefined {
       return {
         type: 'reasoning',
         ...(shown !== '' ? { text: shown } : {}),
-        ...(Object.keys(opaque).length > 0 ? { opaque: { provider, data: opaque } } : {}),
+        ...(Object.keys(opaque).length > 0
+          ? { opaque: { provider: opaqueKey, data: opaque } }
+          : {}),
       }
     }
     case 'function_call':
@@ -243,6 +223,7 @@ function toPart(item: OutputItem, provider: string): AssistantPart | undefined {
         type: 'tool_call',
         callId: item.call_id ?? item.id ?? '',
         tool: item.name ?? '',
+        // The item arrives whole, so its arguments are parsed once.
         input: parseArguments(item.arguments),
       }
     default:
@@ -251,15 +232,43 @@ function toPart(item: OutputItem, provider: string): AssistantPart | undefined {
   }
 }
 
+/**
+ * Error codes a failed response may carry, after which the same request may succeed later. Other
+ * codes describe the request itself.
+ */
+const RETRYABLE_CODES: ReadonlySet<string> = new Set([
+  'server_error',
+  'rate_limit_exceeded',
+  'subscription_sharing_usage_unavailable',
+  'subscription_sharing_user_unavailable',
+])
+
+/** Why the provider stopped a response early, as the harness names it. */
+export const cutReason = (reason: string): CutReason =>
+  reason === 'max_output_tokens'
+    ? 'output_limit'
+    : reason === 'content_filter'
+      ? 'content_filter'
+      : 'other'
+
+/** A failed response, which may succeed later when its code says so. */
+const failed = (code: string | null | undefined, message: string, usage?: ModelUsage): Chunk => ({
+  type: 'failed',
+  code: code ?? null,
+  message,
+  retryable: code !== null && code !== undefined && RETRYABLE_CODES.has(code),
+  ...(usage ? { usage } : {}),
+})
+
 /** Decodes the stream events of one response; each event gives zero or more chunks. */
-export function createOpenResponsesDecoder(options: { provider: string }) {
+export function createResponsesDecoder(options: { opaqueKey: string }): Decoder {
   const items = new Map<number, OutputItem>()
   let finished = false
 
-  const parts = (output: OutputItem[] | undefined): OpenResponsesChunk[] => {
+  const parts = (output: OutputItem[] | undefined): Chunk[] => {
     const list = output ?? [...items.entries()].toSorted(([a], [b]) => a - b).map(([, i]) => i)
     return list.flatMap((i) => {
-      const part = toPart(i, options.provider)
+      const part = toPart(i, options.opaqueKey)
       return part ? [{ type: 'part' as const, part }] : []
     })
   }
@@ -268,8 +277,9 @@ export function createOpenResponsesDecoder(options: { provider: string }) {
     get finished() {
       return finished
     },
-    push(event: unknown): OpenResponsesChunk[] {
-      const e = event as {
+    end: () => [],
+    push({ data }): Chunk[] {
+      const e = data as {
         type?: string
         delta?: string
         output_index?: number
@@ -280,6 +290,10 @@ export function createOpenResponsesDecoder(options: { provider: string }) {
           incomplete_details?: { reason?: string } | null
           usage?: ResponseUsage | null
         }
+        // OpenAI and Open Responses put `code` and `message` on the event itself; some servers
+        // nest them in `error`.
+        code?: string | null
+        message?: string
         error?: { code?: string | null; message?: string }
       }
       switch (e.type) {
@@ -287,6 +301,7 @@ export function createOpenResponsesDecoder(options: { provider: string }) {
         case 'response.refusal.delta':
           return e.delta ? [{ type: 'text_delta', text: e.delta }] : []
         case 'response.reasoning.delta':
+        case 'response.reasoning_text.delta':
         case 'response.reasoning_summary_text.delta':
           return e.delta ? [{ type: 'reasoning_delta', text: e.delta }] : []
         case 'response.output_item.added':
@@ -297,43 +312,38 @@ export function createOpenResponsesDecoder(options: { provider: string }) {
         case 'response.incomplete': {
           finished = true
           const usage = toUsage(e.response?.usage)
-          const incomplete =
-            e.type === 'response.incomplete'
-              ? (e.response?.incomplete_details?.reason ?? 'unknown')
-              : undefined
-          return [
-            ...parts(e.response?.output),
-            {
-              type: 'done',
-              ...(incomplete !== undefined ? { incomplete } : {}),
-              ...(usage ? { usage } : {}),
-            },
-          ]
+          if (e.type === 'response.incomplete') {
+            const incomplete = e.response?.incomplete_details?.reason ?? 'unknown'
+            return [
+              { type: 'done', incomplete, cut: cutReason(incomplete), ...(usage ? { usage } : {}) },
+            ]
+          }
+          return [...parts(e.response?.output), { type: 'done', ...(usage ? { usage } : {}) }]
         }
-        case 'response.failed': {
+        case 'response.failed':
           finished = true
-          const usage = toUsage(e.response?.usage)
           return [
-            {
-              type: 'failed',
-              code: e.response?.error?.code ?? null,
-              message: e.response?.error?.message ?? 'The response failed.',
-              ...(usage ? { usage } : {}),
-            },
+            failed(
+              e.response?.error?.code,
+              e.response?.error?.message ?? 'The response failed.',
+              toUsage(e.response?.usage),
+            ),
           ]
-        }
         case 'error':
           finished = true
           return [
-            {
-              type: 'failed',
-              code: e.error?.code ?? null,
-              message: e.error?.message ?? 'Provider error.',
-            },
+            failed(e.code ?? e.error?.code, e.message ?? e.error?.message ?? 'Provider error.'),
           ]
         default:
           return []
       }
     },
   }
+}
+
+export const responsesApi: ModelApi = {
+  name: 'responses',
+  path: () => '/responses',
+  encode: (request, options) => toResponsesRequest(request, options),
+  decoder: (options: { opaqueKey: string; compat: Compat }) => createResponsesDecoder(options),
 }

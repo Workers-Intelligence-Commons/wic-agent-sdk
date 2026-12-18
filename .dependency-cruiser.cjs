@@ -2,8 +2,7 @@
 // graph (see `exclude`), so a package's tests may use `testing`.
 const allowed = {
   harness: [],
-  'model-pi': ['harness'],
-  'model-compat': ['harness'],
+  'multi-provider': ['harness'],
   'question-tools': ['harness'],
   testing: ['harness'],
   lineage: ['harness', 'question-tools'],

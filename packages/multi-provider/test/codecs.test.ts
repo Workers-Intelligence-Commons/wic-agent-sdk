@@ -1,13 +1,9 @@
 import { describe, expect, test } from 'bun:test'
 
 import type { ModelRequest, ViewEntry } from '@workers-intelligence-commons/harness'
-import {
-  createOpenResponsesDecoder,
-  createSseDecoder,
-  isRetryableStatus,
-  toOpenResponsesRequest,
-  toTranscript,
-} from '@workers-intelligence-commons/harness/codecs'
+
+import { createResponsesDecoder, toResponsesRequest } from '../src/apis/responses.ts'
+import { createSseDecoder, isRetryableStatus, toTranscript } from '../src/index.ts'
 
 const at = '2026-01-01T00:00:00.000Z'
 const t = (text: string) => [{ type: 'text' as const, text }]
@@ -19,7 +15,7 @@ const request = (view: ViewEntry[], extra: Partial<ModelRequest> = {}): ModelReq
   view,
   ...extra,
 })
-const options = { model: 'wpt', provider: 'wic-serving' }
+const options = { model: { id: 'wpt' }, opaqueKey: 'wic-serving', compat: {} }
 
 describe('transcript', () => {
   test('labels what the person did not write, and gives a background outcome as an input', () => {
@@ -50,7 +46,7 @@ describe('transcript', () => {
   })
 })
 
-describe('Open Responses request', () => {
+describe('Responses request', () => {
   test('sends the whole view, statelessly, and reasoning data only to its own provider', () => {
     const view: ViewEntry[] = [
       { id: 'm', at, kind: 'message', parts: t('Tidy up') },
@@ -82,7 +78,7 @@ describe('Open Responses request', () => {
     const tools = [
       { name: 'read', description: 'Reads.', inputSchema: {}, modes: ['awaited' as const] },
     ]
-    const body = toOpenResponsesRequest(request(view, { tools }), options)
+    const body = toResponsesRequest(request(view, { tools }), options)
     if ('_tag' in body) throw new Error('refused')
     expect(body).toMatchObject({
       model: 'wpt',
@@ -110,24 +106,29 @@ describe('Open Responses request', () => {
   test('sends the level of the request as an effort, keeping the summary setting', () => {
     const view: ViewEntry[] = [{ id: 'm', at, kind: 'message', parts: t('Hi') }]
     const effort = (reasoning?: 'off' | 'minimal' | 'high' | 'max', summary = false) => {
-      const body = toOpenResponsesRequest(request(view, reasoning ? { reasoning } : {}), {
+      const body = toResponsesRequest(request(view, reasoning ? { reasoning } : {}), {
         ...options,
-        ...(summary ? { reasoning: { effort: 'low' as const, summary: 'auto' as const } } : {}),
+        ...(summary
+          ? { reasoning: 'low' as const, compat: { reasoningSummary: 'auto' as const } }
+          : {}),
       })
       return '_tag' in body ? body : body.reasoning
     }
     expect(effort('high', true)).toEqual({ effort: 'high', summary: 'auto' })
     expect(effort(undefined, true)).toEqual({ effort: 'low', summary: 'auto' })
     expect(effort('off')).toEqual({ effort: 'none' })
-    expect(effort('minimal')).toEqual({ effort: 'low' })
-    expect(effort('max')).toEqual({ effort: 'xhigh' })
+    // The harness sends only levels the model states, and the API names them all
+    // (https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create,
+    // read 2026-12-14), so a level goes as it is.
+    expect(effort('minimal')).toEqual({ effort: 'minimal' })
+    expect(effort('max')).toEqual({ effort: 'max' })
   })
 
   test('returns a tool name the specification refuses as a value', () => {
     const tools = [
       { name: 'server.tool', description: '', inputSchema: {}, modes: ['awaited' as const] },
     ]
-    expect(toOpenResponsesRequest(request([], { tools }), options)).toEqual({
+    expect(toResponsesRequest(request([], { tools }), options)).toEqual({
       _tag: 'ToolNameRefused',
       name: 'server.tool',
     })
@@ -141,16 +142,16 @@ const sse = (events: object[]) =>
 
 const decodeAll = (raw: string, cut: number) => {
   const s = createSseDecoder()
-  const d = createOpenResponsesDecoder({ provider: 'wic-serving' })
+  const d = createResponsesDecoder({ opaqueKey: 'wic-serving' })
   const out = []
   // The network can cut a message anywhere.
   for (let i = 0; i < raw.length; i += cut) {
-    for (const m of s.push(raw.slice(i, i + cut))) out.push(...d.push(JSON.parse(m.data)))
+    for (const m of s.push(raw.slice(i, i + cut))) out.push(...d.push({ data: JSON.parse(m.data) }))
   }
   return out
 }
 
-describe('Open Responses stream', () => {
+describe('Responses stream', () => {
   test('gives the deltas, then each part whole, then the end', () => {
     const reasoning = {
       type: 'reasoning',
@@ -218,7 +219,7 @@ describe('Open Responses stream', () => {
       { type: 'response.failed', response: { error: { code: 'server_error', message: 'boom' } } },
     ])
     expect(decodeAll(failed, 3)).toEqual([
-      { type: 'failed', code: 'server_error', message: 'boom' },
+      { type: 'failed', code: 'server_error', message: 'boom', retryable: true },
     ])
     const cut = sse([
       {
@@ -226,7 +227,9 @@ describe('Open Responses stream', () => {
         response: { output: [], incomplete_details: { reason: 'max_output_tokens' } },
       },
     ])
-    expect(decodeAll(cut, 5)).toEqual([{ type: 'done', incomplete: 'max_output_tokens' }])
+    expect(decodeAll(cut, 5)).toEqual([
+      { type: 'done', incomplete: 'max_output_tokens', cut: 'output_limit' },
+    ])
   })
 
   test('the SSE decoder follows the standard: CRLF, comments, data over several lines', () => {

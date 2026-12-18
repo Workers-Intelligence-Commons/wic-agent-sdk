@@ -18,7 +18,8 @@ import { check, checkEqual, type ConformanceSuite } from './suite.ts'
  * What the fake provider behind the adapter does with any request:
  * - `text`: answers the text `Hello.`, streamed in any number of pieces, and counts the tokens of
  *   the response as `CONFORMANCE_USAGE`: 12 input tokens, of which 5 read from its cache and 2
- *   written to it, and 3 output tokens;
+ *   written to it, and 3 output tokens; a provider that reports no cache writes counts the same
+ *   without the 2 written;
  * - `tool_call`: calls the tool `echo` with the input `{ "text": "hi" }` and the call identifier
  *   `k1`;
  * - `failure`: refuses the request as invalid, as a provider does with HTTP status 400;
@@ -33,6 +34,22 @@ export type ModelScenario = 'text' | 'tool_call' | 'failure' | 'cut_short' | 'en
  * read from the cache and the 2 written to it.
  */
 export const CONFORMANCE_USAGE: ModelUsage = { input: 5, output: 3, cacheRead: 5, cacheWrite: 2 }
+
+/**
+ * The tokens of the `text` scenario for a provider that reports no tokens written to its cache,
+ * such as one that caches implicitly: its 12 input tokens hold the 5 read from the cache.
+ */
+export const CONFORMANCE_USAGE_WITHOUT_WRITES: ModelUsage = {
+  input: 7,
+  output: 3,
+  cacheRead: 5,
+  cacheWrite: 0,
+}
+
+export type ModelConformanceOptions = {
+  /** The provider reports no tokens written to its cache; `text` then counts as described above. */
+  reportsCacheWrites?: boolean
+}
 
 /** The request every case sends: one message, and the `echo` tool. */
 export const conformanceRequest: ModelRequest = {
@@ -83,7 +100,10 @@ const partsOf = (events: readonly ModelEvent[]): AssistantPart[] =>
 export function modelConformance(
   name: string,
   make: (scenario: ModelScenario) => ModelPort,
+  options: ModelConformanceOptions = {},
 ): ConformanceSuite {
+  const expectedUsage =
+    options.reportsCacheWrites === false ? CONFORMANCE_USAGE_WITHOUT_WRITES : CONFORMANCE_USAGE
   return {
     name: `model conformance: ${name}`,
     cases: [
@@ -130,7 +150,7 @@ export function modelConformance(
           const result = await collect(make('text'))
           check(result.ok, `the stream failed: ${JSON.stringify(result)}`)
           const usages = [...result.value].flatMap((e) => (e.type === 'usage' ? [e.usage] : []))
-          checkEqual(usages, [CONFORMANCE_USAGE], 'one usage event with the provider’s counts')
+          checkEqual(usages, [expectedUsage], 'one usage event with the provider’s counts')
         },
       },
       {

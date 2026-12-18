@@ -1,5 +1,5 @@
 // Fake Open Responses service for the tests: the responses of a provider as event streams, the
-// way `model-compat` reads them.
+// way the `multi-provider` Responses API reads them.
 
 type Output = Record<string, unknown>
 
