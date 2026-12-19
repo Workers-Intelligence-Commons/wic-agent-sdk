@@ -1,7 +1,7 @@
-// The Responses API, as OpenAI and xAI serve it and as the Open Responses specification, version
-// 2026-04-24 (https://www.openresponses.org/specification), describes it: request to body, stream
-// events to chunks. The provider keeps no state: each body carries `store: false` and the whole
-// view, never `previous_response_id`.
+// The Responses API, as OpenAI, xAI and Mistral serve it and as the Open Responses specification,
+// version 2026-04-24 (https://www.openresponses.org/specification), describes it: request to body,
+// stream events to chunks. The provider keeps no state: each body carries `store: false` and the
+// whole view, never `previous_response_id`.
 
 import type {
   AssistantPart,
@@ -26,19 +26,27 @@ import {
 
 type InputContent =
   | { type: 'input_text'; text: string }
-  | { type: 'input_image'; image_url: string }
+  | { type: 'input_image'; image_url: string; detail?: 'auto' }
   | { type: 'input_file'; file_url: string }
 
 export type InputItem =
   | { type: 'message'; role: 'user' | 'developer'; content: InputContent[] }
-  | { type: 'message'; role: 'assistant'; content: { type: 'output_text'; text: string }[] }
+  | {
+      type: 'message'
+      role: 'assistant'
+      content: string | { type: 'output_text'; text: string }[]
+    }
   | { type: 'function_call'; call_id: string; name: string; arguments: string }
   | { type: 'function_call_output'; call_id: string; output: InputContent[] }
   | {
       type: 'reasoning'
+      id?: string
       summary: { type: 'summary_text'; text: string }[]
+      content?: ReasoningText[]
       encrypted_content?: string
     }
+
+type ReasoningText = { type: 'reasoning_text'; text: string }
 
 export type FunctionTool = {
   type: 'function'
@@ -65,17 +73,24 @@ export type ResponsesRequest = {
 export type ReasoningOpaque = {
   encrypted_content?: string
   summary?: { type: 'summary_text'; text: string }[]
+  /** The item's identifier and plain text, kept for a provider that takes them back. */
+  id?: string
+  content?: ReasoningText[]
 }
 
 /** Letters, digits, `_` and `-`, 64 at most: the tool names the specification accepts. */
 const TOOL_NAME = /^[a-zA-Z0-9_-]{1,64}$/
 
-const content = (parts: Part[]): InputContent[] =>
+const content = (parts: Part[], compat: Compat): InputContent[] =>
   parts.map((p) =>
     p.type === 'text'
       ? { type: 'input_text', text: p.text }
       : p.mediaType.startsWith('image/')
-        ? { type: 'input_image', image_url: p.uri }
+        ? {
+            type: 'input_image',
+            image_url: p.uri,
+            ...(compat.plainItems ? { detail: 'auto' as const } : {}),
+          }
         : { type: 'input_file', file_url: p.uri },
   )
 
@@ -87,25 +102,35 @@ const functionTool = (tool: PresentedTool): FunctionTool => ({
   strict: false,
 })
 
-function inputItem(entry: TranscriptEntry, opaqueKey: string): InputItem | undefined {
+function inputItem(
+  entry: TranscriptEntry,
+  { opaqueKey, compat }: Pick<EncodeOptions, 'opaqueKey' | 'compat'>,
+): InputItem | undefined {
   switch (entry.type) {
     case 'user':
     case 'developer':
-      return { type: 'message', role: entry.type, content: content(entry.parts) }
+      return { type: 'message', role: entry.type, content: content(entry.parts, compat) }
     case 'assistant_text':
       return {
         type: 'message',
         role: 'assistant',
-        content: [{ type: 'output_text', text: entry.text }],
+        content: compat.plainItems ? entry.text : [{ type: 'output_text', text: entry.text }],
       }
     case 'reasoning': {
       const data = (entry.opaque?.provider === opaqueKey ? entry.opaque.data : undefined) as
         | ReasoningOpaque
         | undefined
-      if (data?.encrypted_content === undefined && (data?.summary?.length ?? 0) === 0) return
+      if (
+        data?.encrypted_content === undefined &&
+        data?.content === undefined &&
+        (data?.summary?.length ?? 0) === 0
+      )
+        return
       return {
         type: 'reasoning',
+        ...(data?.id !== undefined ? { id: data.id } : {}),
         summary: data?.summary ?? [],
+        ...(data?.content !== undefined ? { content: data.content } : {}),
         ...(data?.encrypted_content !== undefined
           ? { encrypted_content: data.encrypted_content }
           : {}),
@@ -119,7 +144,11 @@ function inputItem(entry: TranscriptEntry, opaqueKey: string): InputItem | undef
         arguments: typeof entry.input === 'string' ? entry.input : JSON.stringify(entry.input),
       }
     case 'tool_result':
-      return { type: 'function_call_output', call_id: entry.callId, output: content(entry.output) }
+      return {
+        type: 'function_call_output',
+        call_id: entry.callId,
+        output: content(entry.output, compat),
+      }
   }
 }
 
@@ -134,7 +163,7 @@ export function toResponsesRequest(
   const refused = request.tools.find((t) => !TOOL_NAME.test(t.name))
   if (refused) return { _tag: 'ToolNameRefused', name: refused.name }
   const input = toTranscript(request).flatMap((entry) => {
-    const item = inputItem(entry, options.opaqueKey)
+    const item = inputItem(entry, options)
     return item ? [item] : []
   })
   const level = request.reasoning ?? options.reasoning
@@ -186,10 +215,13 @@ type OutputItem = {
   arguments?: string
   content?: { type?: string; text?: string; refusal?: string }[]
   summary?: { type?: string; text?: string }[]
-  encrypted_content?: string
+  encrypted_content?: string | null
 }
 
-function toPart(item: OutputItem, opaqueKey: string): AssistantPart | undefined {
+function toPart(
+  item: OutputItem,
+  { opaqueKey, compat }: { opaqueKey: string; compat?: Compat },
+): AssistantPart | undefined {
   switch (item.type) {
     case 'message': {
       const t = (item.content ?? [])
@@ -204,18 +236,22 @@ function toPart(item: OutputItem, opaqueKey: string): AssistantPart | undefined 
         text: s.text ?? '',
       }))
       const shown = raw !== '' ? raw : summary.map((s) => s.text).join('\n\n')
+      const texts = (item.content ?? []).flatMap((c) =>
+        c.text ? [{ type: 'reasoning_text' as const, text: c.text }] : [],
+      )
       const opaque: ReasoningOpaque = {
-        ...(item.encrypted_content !== undefined
+        ...(typeof item.encrypted_content === 'string'
           ? { encrypted_content: item.encrypted_content }
           : {}),
         ...(summary.length > 0 ? { summary } : {}),
+        ...(compat?.plainItems && texts.length > 0 ? { content: texts } : {}),
       }
+      const keeps = Object.keys(opaque).length > 0
+      if (compat?.plainItems && keeps && item.id !== undefined) opaque.id = item.id
       return {
         type: 'reasoning',
         ...(shown !== '' ? { text: shown } : {}),
-        ...(Object.keys(opaque).length > 0
-          ? { opaque: { provider: opaqueKey, data: opaque } }
-          : {}),
+        ...(keeps ? { opaque: { provider: opaqueKey, data: opaque } } : {}),
       }
     }
     case 'function_call':
@@ -261,14 +297,14 @@ const failed = (code: string | null | undefined, message: string, usage?: ModelU
 })
 
 /** Decodes the stream events of one response; each event gives zero or more chunks. */
-export function createResponsesDecoder(options: { opaqueKey: string }): Decoder {
+export function createResponsesDecoder(options: { opaqueKey: string; compat?: Compat }): Decoder {
   const items = new Map<number, OutputItem>()
   let finished = false
 
   const parts = (output: OutputItem[] | undefined): Chunk[] => {
     const list = output ?? [...items.entries()].toSorted(([a], [b]) => a - b).map(([, i]) => i)
     return list.flatMap((i) => {
-      const part = toPart(i, options.opaqueKey)
+      const part = toPart(i, options)
       return part ? [{ type: 'part' as const, part }] : []
     })
   }
@@ -345,5 +381,5 @@ export const responsesApi: ModelApi = {
   name: 'responses',
   path: () => '/responses',
   encode: (request, options) => toResponsesRequest(request, options),
-  decoder: (options: { opaqueKey: string; compat: Compat }) => createResponsesDecoder(options),
+  decoder: createResponsesDecoder,
 }

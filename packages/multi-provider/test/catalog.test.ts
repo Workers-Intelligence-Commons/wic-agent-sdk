@@ -9,6 +9,7 @@ import {
   genericProvider,
   google,
   listModels,
+  mistral,
   openai,
   opencodeGo,
   openrouter,
@@ -33,6 +34,14 @@ const json =
   (body: unknown, status = 200) =>
   () =>
     Response.json(body, { status })
+
+/** A model as Mistral lists it. */
+const card = (id: string, aliases: string[], function_calling = true) => ({
+  id,
+  aliases,
+  max_context_length: 262_144,
+  capabilities: { completion_chat: true, function_calling },
+})
 
 describe('checking a credential', () => {
   test('passes with one light call that carries the credential where the way puts it', async () => {
@@ -207,6 +216,26 @@ describe('listing models', () => {
     expect(prices?.output).toBeCloseTo(0.5, 9)
     expect(prices?.cacheRead).toBeCloseTo(0.01, 9)
     expect(prices?.cacheWrite).toBeCloseTo(0.125, 9)
+  })
+
+  test('Mistral lists a model once whatever its aliases, and leaves out what calls no tool', async () => {
+    const { models } = await list(mistral, {
+      object: 'list',
+      data: [
+        card('mistral-large-latest', ['mistral-large-4-0']),
+        card('mistral-large-4', ['mistral-large-4-0']),
+        card('mistral-next-2701', ['mistral-next-latest']),
+        card('mistral-next-latest', ['mistral-next-2701']),
+        card('mistral-embed', [], false),
+      ],
+    })
+    expect(models.map((m) => [m.id, m.contextSize])).toEqual([
+      ['mistral-large-4', 1_000_000],
+      ['mistral-next-2701', 262_144],
+    ])
+    expect(models[0]?.prices).toEqual({ input: 0.7, output: 2.1, cacheRead: 0.07, cacheWrite: 0.7 })
+    // A model the description does not know speaks the API as the others do.
+    expect(models[1]?.compat).toEqual(models[0]!.compat!)
   })
 
   test('OpenCode Go gives each model its API, and leaves out what is not a text model', async () => {

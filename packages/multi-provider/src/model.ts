@@ -92,7 +92,7 @@ export function errorOf(body: string): { message?: string; code?: string } {
         status?: string
         details?: { error_code?: string }
       }
-      detail?: string
+      detail?: unknown
     }
     const e = parsed.error
     const code =
@@ -100,7 +100,8 @@ export function errorOf(body: string): { message?: string; code?: string } {
       (typeof e?.code === 'string' ? e.code : undefined) ??
       e?.status ??
       e?.type
-    const message = e?.message ?? parsed.detail
+    // Mistral lists what is wrong with a request in `detail`: the whole body then says it.
+    const message = e?.message ?? (typeof parsed.detail === 'string' ? parsed.detail : undefined)
     return { ...(message ? { message } : {}), ...(code ? { code } : {}) }
   } catch {
     return {}
