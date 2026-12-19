@@ -44,6 +44,11 @@ export type Compat = {
   cacheControl?: boolean
   /** Responses: the reasoning summary to ask for; none by default. */
   reasoningSummary?: 'auto' | 'concise' | 'detailed'
+  /**
+   * Responses: the provider gives its reasoning in plain text and takes it back as it came, and its
+   * schema takes a past answer as plain text and an image with its `detail`.
+   */
+  plainItems?: boolean
   /** Anthropic Messages: the model takes no `thinking` nor `output_config` field. */
   noThinking?: boolean
 }

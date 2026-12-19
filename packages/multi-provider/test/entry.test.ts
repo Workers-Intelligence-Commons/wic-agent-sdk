@@ -12,6 +12,7 @@ test('the entry point exports the adapter, its catalog and its providers', async
     'anthropic',
     'google',
     'xai',
+    'mistral',
     'opencodeGo',
     'openrouter',
   ]) {

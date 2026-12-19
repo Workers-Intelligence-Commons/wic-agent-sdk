@@ -3,7 +3,7 @@ import { describe, expect, test } from 'bun:test'
 import type { ModelRequest, ViewEntry } from '@workers-intelligence-commons/harness'
 
 import { createResponsesDecoder, toResponsesRequest } from '../src/apis/responses.ts'
-import { createSseDecoder, isRetryableStatus, toTranscript } from '../src/index.ts'
+import { type Compat, createSseDecoder, isRetryableStatus, toTranscript } from '../src/index.ts'
 
 const at = '2026-01-01T00:00:00.000Z'
 const t = (text: string) => [{ type: 'text' as const, text }]
@@ -101,6 +101,79 @@ describe('Responses request', () => {
         output: [{ type: 'input_text', text: 'content' }],
       },
     ])
+  })
+
+  test('gives a provider that takes plain items its own reasoning back, as it came', () => {
+    const compat = { plainItems: true }
+    const decoder = createResponsesDecoder({ opaqueKey: 'plain', compat })
+    const item = {
+      type: 'reasoning',
+      id: 'rs1',
+      summary: [],
+      content: [
+        { type: 'reasoning_text', text: 'h' },
+        { type: 'reasoning_text', text: 'mm' },
+      ],
+      encrypted_content: null,
+    }
+    const chunks = decoder.push({
+      data: { type: 'response.completed', response: { output: [item] } },
+    })
+    const part = chunks[0]?.type === 'part' ? chunks[0].part : undefined
+    if (part?.type !== 'reasoning' || !part.opaque) throw new Error('no reasoning kept')
+    const image = {
+      type: 'file' as const,
+      mediaType: 'image/png',
+      uri: 'data:image/png;base64,AA',
+      sha256: 'x',
+    }
+    const view: ViewEntry[] = [
+      { id: 'm', at, kind: 'message', parts: [...t('Look'), image] },
+      { id: 'r', at, kind: 'reasoning', text: 'hmm', opaque: part.opaque },
+      { id: 'a', at, kind: 'text', text: 'Looking.' },
+    ]
+    const body = toResponsesRequest(request(view), { ...options, opaqueKey: 'plain', compat })
+    if ('_tag' in body) throw new Error('refused')
+    expect(body.input).toEqual([
+      {
+        type: 'message',
+        role: 'user',
+        content: [
+          { type: 'input_text', text: 'Look' },
+          { type: 'input_image', image_url: 'data:image/png;base64,AA', detail: 'auto' },
+        ],
+      },
+      {
+        type: 'reasoning',
+        id: 'rs1',
+        summary: [],
+        content: [
+          { type: 'reasoning_text', text: 'h' },
+          { type: 'reasoning_text', text: 'mm' },
+        ],
+      },
+      { type: 'message', role: 'assistant', content: 'Looking.' },
+    ])
+  })
+
+  test('keeps the identifier of a reasoning without plain text only where items go back whole', () => {
+    const item = { type: 'reasoning', id: 'rs1', summary: [], encrypted_content: 'E' }
+    const kept = (compat: Compat, encrypted_content: string | null) => {
+      const [chunk] = createResponsesDecoder({ opaqueKey: 'p', compat }).push({
+        data: {
+          type: 'response.completed',
+          response: { output: [{ ...item, encrypted_content }] },
+        },
+      })
+      return chunk?.type === 'part' && chunk.part.type === 'reasoning'
+        ? chunk.part.opaque?.data
+        : undefined
+    }
+    expect(kept({ plainItems: true }, 'E')).toEqual({ id: 'rs1', encrypted_content: 'E' })
+    expect(kept({}, 'E')).toEqual({ encrypted_content: 'E' })
+    // An item that carries nothing to send back is not kept.
+    expect(kept({ plainItems: true }, null)).toBeUndefined()
+    expect(kept({}, null)).toBeUndefined()
   })
 
   test('sends the level of the request as an effort, keeping the summary setting', () => {

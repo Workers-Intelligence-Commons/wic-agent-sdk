@@ -19,6 +19,7 @@ import {
   anthropic,
   genericProvider,
   google,
+  mistral,
   type ModelInfo,
   multiProviderModel,
   type MultiProviderModelOptions,
@@ -453,6 +454,15 @@ describe('credentials', () => {
       },
     ],
     [
+      'Mistral, as a bearer token',
+      mistral,
+      'mistral-large-4',
+      (url, h) => {
+        expect(url.href).toBe('https://api.mistral.ai/v1/responses')
+        expect(h.get('authorization')).toBe('Bearer sk-secret')
+      },
+    ],
+    [
       'OpenRouter, as a bearer token',
       openrouter,
       'x-ai/grok-4.7',
@@ -479,6 +489,21 @@ describe('credentials', () => {
       check(new URL(call.url), headersOf(call))
     })
   }
+
+  test('Mistral caches under the conversation, and gets only fields it documents', async () => {
+    const { fetch, calls } = fakeFetch([() => new Response('{}', { status: 400 })])
+    await run(on(mistral, 'mistral-large-4', fetch))
+    const body = bodyOf(calls[0]!)
+    expect(body).toMatchObject({ prompt_cache_key: 'c1', store: false })
+    expect(body).not.toHaveProperty('include')
+  })
+
+  test('a refusal that lists its details gives them as text', async () => {
+    const body = JSON.stringify({ detail: [{ loc: ['body', 'model'], msg: 'Field required' }] })
+    const { fetch } = fakeFetch([() => new Response(body, { status: 422 })])
+    const failure = failureOf(await run(on(mistral, 'mistral-large-4', fetch)))
+    expect(failure).toMatchObject({ status: 422, message: body, retryable: false })
+  })
 
   test('the credential is read at each call, and its headers go with it', async () => {
     const asked: unknown[] = []
@@ -1242,5 +1267,6 @@ describe('reasoning levels', () => {
     expect(levels(anthropic, 'claude-opus-5-5')).not.toContain('off')
     expect(levels(anthropic, 'claude-haiku-5-5')).toContain('off')
     expect(levels(xai, 'grok-4.3')).toEqual(['off', 'low', 'medium'])
+    expect(levels(mistral, 'mistral-large-4')).toEqual(['low', 'medium', 'high'])
   })
 })
