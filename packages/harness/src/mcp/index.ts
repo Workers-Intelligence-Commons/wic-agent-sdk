@@ -129,6 +129,11 @@ export type McpApps = {
   /** Reads the page `uri` of `server` and checks the addresses it declares. */
   readPage: (server: string, uri: string) => Promise<McpAppPage | McpAppFailure>
   /**
+   * Whether `server` offers `tool` to its pages, by the rule `forward` applies to a tool call:
+   * `true`, or the failure `forward` would return. Nothing is sent to the server.
+   */
+  offers: (server: string, tool: string) => Promise<true | McpAppFailure>
+  /**
    * Sends to `server` a request of a page that came from it. A tool call is refused unless the
    * server offers the tool to pages and the application's `allow` and `deny` keep it.
    */
@@ -644,6 +649,23 @@ class Connection {
     }
   }
 
+  /** Why a tool is not offered to pages, or `true` when it is. */
+  #offeredToPages(name: string): true | McpAppFailure {
+    const tool = this.#tools.find((t) => t.name === name)
+    if (tool && offered(this.server, name) && visibilityOf(tool).includes('app')) return true
+    return {
+      _tag: 'NotOfferedToPages',
+      server: this.server.name,
+      tool: name,
+      message: `The MCP server ${this.server.name} does not offer ${name} to its pages.`,
+    }
+  }
+
+  async offers(tool: string): Promise<true | McpAppFailure> {
+    const client = await this.#forPage()
+    return client instanceof Client ? this.#offeredToPages(tool) : client
+  }
+
   async forward(request: PageRequest, signal?: AbortSignal): Promise<unknown> {
     const client = await this.#forPage()
     if (!(client instanceof Client)) return client
@@ -652,15 +674,8 @@ class Connection {
       switch (request.method) {
         case 'tools/call': {
           const { name } = request.params
-          const tool = this.#tools.find((t) => t.name === name)
-          if (!tool || !offered(this.server, name) || !visibilityOf(tool).includes('app')) {
-            return {
-              _tag: 'NotOfferedToPages',
-              server: this.server.name,
-              tool: name,
-              message: `The MCP server ${this.server.name} does not offer ${name} to its pages.`,
-            } satisfies McpAppFailure
-          }
+          const refusal = this.#offeredToPages(name)
+          if (refusal !== true) return refusal
           return await client.callTool({ name, arguments: request.params.arguments ?? {} }, options)
         }
         case 'resources/read':
@@ -744,6 +759,7 @@ export async function connectMcp(
     apps: {
       readPage: async (server, uri) =>
         (await named(server)?.readPage(uri)) ?? unknownServer(server),
+      offers: async (server, tool) => (await named(server)?.offers(tool)) ?? unknownServer(server),
       forward: async (server, request, signal) => {
         const connection = named(server)
         if (!connection) return unknownServer(server)

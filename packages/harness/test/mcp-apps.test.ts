@@ -212,6 +212,25 @@ describe('MCP Apps', () => {
     }
   })
 
+  test('offers answers before any call whether pages reach a tool, and sends nothing', async () => {
+    const { server, mcp } = await showWeek({ apps: true })
+    try {
+      const sent = server.seen.length
+      expect(await mcp.apps.offers('calendar', 'refresh')).toBe(true)
+      expect(await mcp.apps.offers('calendar', 'clear_week')).toMatchObject({
+        _tag: 'NotOfferedToPages',
+        tool: 'clear_week',
+      })
+      expect(await mcp.apps.offers('calendar', 'unknown')).toMatchObject({
+        _tag: 'NotOfferedToPages',
+      })
+      expect(await mcp.apps.offers('mail', 'refresh')).toMatchObject({ _tag: 'UnknownServer' })
+      expect(server.seen.length).toBe(sent)
+    } finally {
+      await mcp.close()
+    }
+  })
+
   test('without apps, nothing is announced, no tool has a page, and pages reach nothing', async () => {
     const { server, mcp, requests, result } = await showWeek({})
     try {
@@ -226,6 +245,9 @@ describe('MCP Apps', () => {
       expect(
         await mcp.apps.forward('calendar', { method: 'tools/call', params: { name: 'refresh' } }),
       ).toMatchObject({ _tag: 'AppsNotEnabled' })
+      expect(await mcp.apps.offers('calendar', 'refresh')).toMatchObject({
+        _tag: 'AppsNotEnabled',
+      })
     } finally {
       await mcp.close()
     }
