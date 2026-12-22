@@ -121,6 +121,11 @@ export type Report = (
       specs?: readonly ToolSpec[] | undefined
       usage?: ModelUsage | undefined
     }
+  /**
+   * The response was stopped before its end: `parts` are what had streamed. Its calls are left
+   * out, so none of them runs.
+   */
+  | { type: 'model_stopped'; parts: AssistantPart[] }
   | {
       type: 'model_failed'
       error: string
@@ -264,6 +269,24 @@ function budgetSpent(state: State, limits: Limits): boolean {
   return limits.modelCalls !== undefined && state.modelCalls >= limits.modelCalls
 }
 
+/**
+ * Fails the calls that wait and ends the need for an answer. A background call that already runs
+ * keeps running: its outcome may still arrive.
+ */
+function interruptItems(w: ReturnType<typeof writer>, state: State) {
+  const stopped = state.calls.filter((c) => isOpen(c) && !(c.result === 'receipt' && c.running))
+  if (stopped.length === 0 && !state.needsAnswer) return
+  for (const call of stopped) close(w, call, text('Interrupted.'), true)
+  w.add({ kind: 'interrupted' })
+}
+
+/** The items an interruption appends, as the `interrupt` input writes them. */
+export function interruption(state: State, at: string): Item[] {
+  const w = writer(state, state.opened?.conversationId ?? '', at)
+  interruptItems(w, state)
+  return w.items
+}
+
 /** The items an input appends to a conversation. */
 export function accept(
   state: State,
@@ -362,14 +385,9 @@ export function accept(
       w.add({ kind: 'tool_answer', callId: call.callId, answer: input.answer })
       break
     }
-    case 'interrupt': {
-      // A background call that already runs keeps running: its outcome may still arrive.
-      const stopped = state.calls.filter((c) => isOpen(c) && !(c.result === 'receipt' && c.running))
-      if (stopped.length === 0 && !state.needsAnswer) break
-      for (const call of stopped) close(w, call, text('Interrupted.'), true)
-      w.add({ kind: 'interrupted' })
+    case 'interrupt':
+      interruptItems(w, state)
       break
-    }
     case 'resume':
       if (state.failed || (state.needsAnswer && budgetSpent(state, limits))) {
         w.add({ kind: 'resumed' })
@@ -474,6 +492,22 @@ export function record(state: State, report: Report, limits: Limits = {}): Item[
     case 'model_response':
       responseItems(w, state, report.parts, report.specs, report.usage)
       break
+    case 'model_stopped': {
+      const kept = report.parts.filter((p) => p.type !== 'tool_call')
+      kept.forEach((part, index) => {
+        const stopped = index === kept.length - 1 ? { stopped: true as const } : {}
+        if (part.type === 'text') w.add({ kind: 'text', text: part.text, ...stopped })
+        else if (part.type === 'reasoning') {
+          w.add({
+            kind: 'reasoning',
+            ...(part.text !== undefined ? { text: part.text } : {}),
+            ...(part.opaque ? { opaque: part.opaque } : {}),
+            ...stopped,
+          })
+        }
+      })
+      break
+    }
     case 'model_failed':
       w.add({
         kind: 'model_failed',
