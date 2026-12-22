@@ -182,6 +182,16 @@ The harness and its adapters support the protocols built around agents in recent
 | Agents and agents  | A2A                                                                     |
 | Instructions       | Agent Skills, AGENTS.md                                                 |
 
+### MCP extensions
+
+An extension of MCP adds to the protocol something that a server and an application both have to support, for example MCP Apps, through which a server gives a page to show with one of its tools. The SDK aims to support every official extension, and it supports the whole of each one it takes on, so an application does not speak the protocol of an extension itself. The extensions that add a way to sign in to a server are the exception, because signing in belongs to the application, whatever the method, as the section Authentication says.
+
+Some of what an extension asks needs a screen, the person, a store or a clock, which belong to the application. The SDK hands that part over as typed values and takes the answer the same way. It announces an extension to a server only when the application says that it does its part.
+
+For MCP Apps, the SDK reads the page from the server and checks the addresses it declares. It keeps the data that a tool result holds for the page beside the parts the model reads, and the model never receives it. The SDK hides from the model the tools that a server offers to its pages only. A page can call only the tools of the server connection it came from, and the SDK refuses it those that the server does not offer to pages.
+
+The SDK also reads and writes the messages exchanged with the page, over the channel that the application gives it. The application draws the page, isolates it, and decides whether a call that the page asks for may run.
+
 ## Packages
 
 The packages sit on tiers. A package of a lower tier never depends on one of a higher tier.
