@@ -10,6 +10,7 @@ import {
   opensConversation,
   type FinalState,
   type Input,
+  interruption,
   type Limits,
   next,
   record,
@@ -69,7 +70,33 @@ export type HarnessEvent =
   /** Always the last event of a call to `send` that did not fail. */
   | { type: 'final'; final: FinalState }
 
+/** What a call to `send` takes besides its input. */
+export type SendOptions = {
+  /**
+   * Stops the call. The work in progress ends: a response that was streaming is written as far as
+   * it streamed, without its calls, and its last item carries `stopped`. Then the calls that wait
+   * fail as on an `interrupt` input, and the call ends with its final state.
+   */
+  stop?: AbortSignal
+}
+
 type Services = Model | Tools | Permissions | Journal
+
+/** What `stoppable` gives instead of the work's result when the stop signal aborted first. */
+const STOPPED: unique symbol = Symbol('stopped')
+
+/** The work, or `STOPPED` when `signal` aborts first, which interrupts the work. */
+const stoppable = <A, E, R>(signal: AbortSignal | undefined, work: Effect.Effect<A, E, R>) =>
+  signal === undefined ? work : Effect.raceFirst(work, Effect.as(abortOf(signal), STOPPED))
+
+/** Succeeds once `signal` aborts. */
+const abortOf = (signal: AbortSignal): Effect.Effect<void> =>
+  Effect.callback<void>((resume) => {
+    if (signal.aborted) return resume(Effect.void)
+    const done = () => resume(Effect.void)
+    signal.addEventListener('abort', done, { once: true })
+    return Effect.sync(() => signal.removeEventListener('abort', done))
+  })
 
 const textParts = (t: string): Part[] => [{ type: 'text', text: t }]
 
@@ -86,6 +113,7 @@ export const run = (
   conversationId: string,
   input: Input,
   emit: (event: HarnessEvent) => Effect.Effect<void>,
+  options: SendOptions = {},
 ): Effect.Effect<FinalState, SendFailure, Services> =>
   Effect.gen(function* () {
     const journal = yield* Journal
@@ -94,6 +122,8 @@ export const run = (
     const permissions = yield* Permissions
 
     let state = replay(yield* journal.read(conversationId))
+    /** Set once the stop signal was handled: from then on the call only writes and finishes. */
+    let stopping = false
 
     /**
      * The limits for the conversation as it stands. With no limit set, one result keeps at most
@@ -126,6 +156,8 @@ export const run = (
         }
         return listedTools(listing)
       })
+
+    const at = input.at
 
     const write = (items: readonly Item[]) =>
       Effect.gen(function* () {
@@ -176,33 +208,68 @@ export const run = (
 
     /**
      * Streams one response, passing its deltas on when `deltas`; a failure is reported, then
-     * returned as text. The usage the model reported comes with either, even after a failure.
+     * returned as text. The usage the model reported comes with either, even after a failure. When
+     * the stop signal aborts, `stopped` holds the whole parts received, then the text and reasoning
+     * passed on since the last of them.
      */
     function callModel(request: ModelRequest, deltas: boolean) {
       const parts: AssistantPart[] = []
+      let streamed: ({ type: 'text'; text: string } | { type: 'reasoning'; text: string })[] = []
       let usage: ModelUsage | undefined
-      return model.stream(request).pipe(
+      const answered = model.stream(request).pipe(
         Stream.runForEach((event) => {
           switch (event.type) {
             case 'part':
-              return Effect.sync(() => void parts.push(event.part))
+              return Effect.sync(() => {
+                parts.push(event.part)
+                streamed = []
+              })
             case 'usage':
               return Effect.sync(() => void (usage = event.usage))
             default:
-              return deltas ? emit(event) : Effect.void
+              if (!deltas) return Effect.void
+              // A delta counts once it is passed on, so the stopped response holds what was shown.
+              return emit(event).pipe(
+                Effect.tap(() =>
+                  Effect.sync(() => {
+                    const type = event.type === 'text_delta' ? 'text' : 'reasoning'
+                    const last = streamed.at(-1)
+                    if (last?.type === type) last.text += event.text
+                    else streamed.push({ type, text: event.text })
+                  }),
+                ),
+              )
           }
         }),
-        Effect.as<{ parts: AssistantPart[] } | { failure: string; record?: ModelFailureRecord }>({
-          parts,
-        }),
+        Effect.as<
+          | { parts: AssistantPart[] }
+          | { failure: string; record?: ModelFailureRecord }
+          | { stopped: AssistantPart[] }
+        >({ parts }),
         Effect.catch((failure: ModelFailure) =>
           emit({ type: 'port_failure', failure }).pipe(
             Effect.as({ failure: describeFailure(failure), record: failureRecord(failure) }),
           ),
         ),
-        Effect.map((answer) => ({ ...answer, usage })),
+      )
+      return stoppable(options.stop, answered).pipe(
+        Effect.map((answer) => ({
+          ...(answer === STOPPED ? { stopped: [...parts, ...streamed] } : answer),
+          usage,
+        })),
       )
     }
+
+    /**
+     * Writes what had streamed of a stopped response, then fails the calls that wait, as an
+     * `interrupt` input does.
+     */
+    const stopHere = (parts: AssistantPart[]) =>
+      Effect.gen(function* () {
+        stopping = true
+        yield* write(record(state, { type: 'model_stopped', parts, at }))
+        yield* write(interruption(state, at))
+      })
 
     /**
      * The tool a call reaches, its declaration and the input it receives. In the fixed mode the
@@ -219,14 +286,21 @@ export const run = (
         return { tool: reached.tool, input: passed, spec, specs }
       })
 
-    const at = input.at
     while (true) {
+      if (!stopping && options.stop?.aborted) {
+        yield* stopHere([])
+        continue
+      }
       const opened = state.opened
       const instructions = opened?.instructions ?? ''
       const toolMode = opened?.toolMode ?? 'fixed'
       const limits = limitsOf(opened)
       const step = next(state, at, limits, roomOf(opened))
       const before = state.lastId
+      // An interruption leaves no call to check or run and no answer to ask for.
+      if (stopping && step.type !== 'write' && step.type !== 'finish') {
+        return yield* Effect.die(new Error(`the ${step.type} step came after a stop`))
+      }
       switch (step.type) {
         case 'finish':
           yield* emit({ type: 'final', final: step.final })
@@ -235,18 +309,27 @@ export const run = (
           yield* write(step.items)
           break
         case 'check_permission': {
-          const target = yield* resolve(step.call, toolMode, opened)
-          const answer = yield* permissions.check({
-            conversationId,
-            callId: step.call.callId,
-            tool: target.tool,
-            input: target.input,
-            mode: step.call.mode,
-            annotations: target.spec?.annotations ?? {},
-            meta: target.spec?.meta ?? {},
-            trust: state.trust,
-            at,
-          })
+          const answer = yield* stoppable(
+            options.stop,
+            Effect.gen(function* () {
+              const target = yield* resolve(step.call, toolMode, opened)
+              return yield* permissions.check({
+                conversationId,
+                callId: step.call.callId,
+                tool: target.tool,
+                input: target.input,
+                mode: step.call.mode,
+                annotations: target.spec?.annotations ?? {},
+                meta: target.spec?.meta ?? {},
+                trust: state.trust,
+                at,
+              })
+            }),
+          )
+          if (answer === STOPPED) {
+            yield* stopHere([])
+            continue
+          }
           yield* write(
             record(state, { type: 'permission', callId: step.call.callId, answer, at }, limits),
           )
@@ -255,30 +338,40 @@ export const run = (
         case 'run_tool': {
           const call = step.call
           let limitMs: number | undefined
-          const outcome: ToolRun | ToolFailure = yield* Effect.gen(function* () {
-            const target = yield* resolve(call, toolMode, opened)
-            limitMs = target.spec?.backgroundLimitMs
-            if (toolMode === 'open' && call.tool === SEARCH_TOOL.name) {
-              const query = (call.input as { query?: unknown } | null)?.query
-              return { type: 'done', output: textParts(searchResult(target.specs, query)) } as const
-            }
-            if (toolMode === 'open' && !target.spec) {
-              return {
-                type: 'done',
-                output: textParts(`There is no tool named ${target.tool}.`),
-                isError: true,
-              } as const
-            }
-            return yield* tools.run({
-              conversationId,
-              callId: call.callId,
-              tool: target.tool,
-              input: target.input,
-              mode: call.mode,
-              at,
-              ...(call.answered ? { answered: call.answered } : {}),
-            })
-          }).pipe(Effect.catch((failure) => Effect.succeed(failure)))
+          const outcome = yield* stoppable<ToolRun | ToolFailure, never, Services>(
+            options.stop,
+            Effect.gen(function* () {
+              const target = yield* resolve(call, toolMode, opened)
+              limitMs = target.spec?.backgroundLimitMs
+              if (toolMode === 'open' && call.tool === SEARCH_TOOL.name) {
+                const query = (call.input as { query?: unknown } | null)?.query
+                return {
+                  type: 'done',
+                  output: textParts(searchResult(target.specs, query)),
+                } as const
+              }
+              if (toolMode === 'open' && !target.spec) {
+                return {
+                  type: 'done',
+                  output: textParts(`There is no tool named ${target.tool}.`),
+                  isError: true,
+                } as const
+              }
+              return yield* tools.run({
+                conversationId,
+                callId: call.callId,
+                tool: target.tool,
+                input: target.input,
+                mode: call.mode,
+                at,
+                ...(call.answered ? { answered: call.answered } : {}),
+              })
+            }).pipe(Effect.catch((failure) => Effect.succeed(failure))),
+          )
+          if (outcome === STOPPED) {
+            yield* stopHere([])
+            continue
+          }
           if ('_tag' in outcome) {
             yield* emit({ type: 'port_failure', failure: outcome, callId: call.callId })
             const output = textParts(`The tool failed: ${describeFailure(outcome)}`)
@@ -353,6 +446,10 @@ export const run = (
             },
             false,
           )
+          if ('stopped' in answer) {
+            yield* stopHere([])
+            continue
+          }
           const summary =
             'failure' in answer
               ? ''
@@ -394,6 +491,10 @@ export const run = (
             },
             true,
           )
+          if ('stopped' in answer) {
+            yield* stopHere(answer.stopped)
+            continue
+          }
           if ('failure' in answer) {
             yield* write(
               record(state, {
@@ -441,11 +542,16 @@ export const send = (
   config: HarnessConfig,
   conversationId: string,
   input: Input,
+  options: SendOptions = {},
 ): Stream.Stream<HarnessEvent, SendFailure, Services> =>
   Stream.callback<HarnessEvent, SendFailure, Services>(
     (queue) =>
-      run(config, conversationId, input, (event) =>
-        Queue.offer(queue, event).pipe(Effect.asVoid),
+      run(
+        config,
+        conversationId,
+        input,
+        (event) => Queue.offer(queue, event).pipe(Effect.asVoid),
+        options,
       ).pipe(
         Effect.matchEffect({
           onSuccess: () => Queue.end(queue),

@@ -47,7 +47,7 @@ const harness = createHarness({
   journal,       // port: the items of a conversation
 })
 
-harness.send(conversationId, input)  →  a stream of events, then a final state
+harness.send(conversationId, input, { stop })  →  a stream of events, then a final state
 ```
 
 The inputs form a closed list:
@@ -59,6 +59,8 @@ The inputs form a closed list:
 - an interruption. It fails the calls that still wait, for a permission or an awaited outcome, and leaves running background calls running: their outcomes may still arrive, and the application cancels them if it wants;
 - a request to resume unfinished work, after a wake-up, after a turn that ran out of budget or after a failed model call. A resume starts no new work: to have an agent act on a wake-up, the application sends context;
 - a timeout, sent at or after the time of a deadline, which fails the calls that waited too long.
+
+The application can stop a call to `send` while it runs, through a signal it gives with the input. The work in progress ends. A model response that was streaming is written as far as it had streamed, marked as stopped, without its tool calls, so none of them runs. The model receives it in later requests as a reply that was stopped. The calls that wait then fail as on an interruption, and the call ends with its final state.
 
 Every input carries the current time. A message, context or a message from another agent may also carry an idempotency key: given again under the same key, whatever its time, it is written once, so that a sender that retries delivers it once.
 

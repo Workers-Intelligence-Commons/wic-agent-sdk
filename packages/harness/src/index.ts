@@ -38,7 +38,7 @@ export type {
   ToolsPort,
 } from './ports.ts'
 export { Journal, listedTools, Model, Permissions, Tools } from './ports.ts'
-export type { HarnessConfig, HarnessEvent } from './engine.ts'
+export type { HarnessConfig, HarnessEvent, SendOptions } from './engine.ts'
 export { replayConversation, send } from './engine.ts'
 export type {
   Harness,

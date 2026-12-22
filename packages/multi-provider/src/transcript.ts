@@ -88,13 +88,33 @@ function entryOf(entry: ViewEntry, tools: ReadonlyMap<string, string>): Transcri
   }
 }
 
+/**
+ * Follows a response that was stopped before its end. No API takes back reasoning without the
+ * provider's own data, such as a signature or encrypted content, so the reasoning that had
+ * streamed comes here, as text.
+ */
+export function stoppedNote(reasoning: readonly string[]): Part[] {
+  const note = 'Your reply above was stopped before it ended: it ends where it was stopped.'
+  if (reasoning.length === 0) return text(note)
+  return text(`${note}\nWhat you had thought until then, unfinished:\n${reasoning.join('\n')}`)
+}
+
 /** The entries the model reads for a request, oldest first. */
 export function toTranscript(request: Pick<ModelRequest, 'view'>): TranscriptEntry[] {
   const tools = new Map<string, string>()
   const out: TranscriptEntry[] = []
+  /** The reasoning of the current response that carries no provider data. */
+  let unsigned: string[] = []
   for (const entry of request.view) {
     if (entry.kind === 'tool_call') tools.set(entry.callId, entry.tool)
+    if (entry.kind !== 'text' && entry.kind !== 'reasoning' && entry.kind !== 'tool_call') {
+      unsigned = []
+    }
+    if (entry.kind === 'reasoning' && !entry.opaque && entry.text) unsigned.push(entry.text)
     out.push(...entryOf(entry, tools))
+    if ((entry.kind === 'text' || entry.kind === 'reasoning') && entry.stopped) {
+      out.push({ type: 'developer', parts: stoppedNote(unsigned) })
+    }
   }
   return out
 }

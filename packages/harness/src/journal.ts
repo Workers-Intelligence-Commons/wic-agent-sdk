@@ -122,14 +122,16 @@ export type ItemBody =
   | { kind: 'agent_message'; agent: string; trust: Trust; parts: Part[] }
   /**
    * The items of a model response. The last one of a response carries its `usage`, when the model
-   * reported it.
+   * reported it. A response stopped through `send`'s `stop` signal keeps the text and reasoning
+   * that had streamed, no tool call, and its last item carries `stopped`.
    */
-  | { kind: 'text'; text: string; usage?: ModelUsage }
+  | { kind: 'text'; text: string; usage?: ModelUsage; stopped?: true }
   | {
       kind: 'reasoning'
       text?: string
       opaque?: { provider: string; data: unknown }
       usage?: ModelUsage
+      stopped?: true
     }
   | {
       kind: 'tool_call'
