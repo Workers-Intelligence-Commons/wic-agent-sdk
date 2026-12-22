@@ -186,7 +186,7 @@ The harness and its adapters support the protocols built around agents in recent
 
 ### MCP extensions
 
-An extension of MCP adds to the protocol something that a server and an application both have to support, for example MCP Apps, through which a server gives a page to show with one of its tools. The SDK aims to support every official extension, so that an application does not speak the protocol of an extension itself. It supports each one it takes on except the parts that this section names. The extensions that add a way to sign in to a server are the exception, because signing in belongs to the application, whatever the method, as the section Authentication says.
+An extension of MCP adds to the protocol something that a server and an application both have to support, for example MCP Apps, through which a server gives a page to show with one of its tools. The SDK aims to support every official extension, so that an application does not speak the protocol of an extension itself. The extensions that add a way to sign in to a server are the exception, because signing in belongs to the application, whatever the method, as the section Authentication says.
 
 Some of what an extension asks needs a screen, the person, a store or a clock, which belong to the application. The SDK hands that part over as typed values and takes the answer the same way. It announces an extension to a server only when the application says that it does its part.
 
