@@ -325,6 +325,7 @@ export const run = (
                   callId: call.callId,
                   output: outcome.output,
                   ...(outcome.isError ? { isError: true } : {}),
+                  ...(outcome.display !== undefined ? { display: outcome.display } : {}),
                   at,
                 },
                 limits,

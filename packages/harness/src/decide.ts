@@ -127,7 +127,7 @@ export type Report = (
       failure?: ModelFailureRecord | undefined
       usage?: ModelUsage | undefined
     }
-  | { type: 'tool_done'; callId: string; output: Part[]; isError?: boolean }
+  | { type: 'tool_done'; callId: string; output: Part[]; isError?: boolean; display?: unknown }
   /**
    * The tool will deliver its outcome later, as an input. `limitMs` is how long a background call
    * may run, from its tool's `backgroundLimitMs`.
@@ -219,8 +219,13 @@ function close(
   output: Part[],
   isError: boolean,
   trust?: Trust,
+  display?: unknown,
 ) {
-  const extra = { ...(isError ? { isError: true } : {}), ...(trust ? { trust } : {}) }
+  const extra = {
+    ...(isError ? { isError: true } : {}),
+    ...(trust ? { trust } : {}),
+    ...(display !== undefined ? { display } : {}),
+  }
   if (call.result === 'none') w.add({ kind: 'tool_result', callId: call.callId, output, ...extra })
   else if (call.result === 'receipt' && !call.outcome) {
     w.add({ kind: 'tool_outcome', callId: call.callId, output, ...extra })
@@ -249,9 +254,10 @@ function outcomeItems(
   isError: boolean | undefined,
   limits: Limits,
   trust?: Trust,
+  display?: unknown,
 ) {
   if (call.permission !== 'allow') return
-  close(w, call, truncate(output, limits.resultChars), isError === true, trust)
+  close(w, call, truncate(output, limits.resultChars), isError === true, trust, display)
 }
 
 function budgetSpent(state: State, limits: Limits): boolean {
@@ -478,7 +484,9 @@ export function record(state: State, report: Report, limits: Limits = {}): Item[
       break
     case 'tool_done': {
       const call = findCall(state, report.callId)
-      if (call) outcomeItems(w, call, report.output, report.isError, limits)
+      if (call) {
+        outcomeItems(w, call, report.output, report.isError, limits, undefined, report.display)
+      }
       break
     }
     case 'tool_running': {

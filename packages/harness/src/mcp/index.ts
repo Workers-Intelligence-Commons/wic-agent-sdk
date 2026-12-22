@@ -1,7 +1,8 @@
 // MCP servers as a tools port. Each connection opens on demand, negotiates the protocol version,
 // lists the server's tools, and reopens after a disconnection; a broken connection gives the call an
 // error result and never fails the turn. This file uses only web-standard APIs: launching a local
-// server over stdio is in `./node`.
+// server over stdio is in `./node`, and the messages exchanged with a page of MCP Apps are in
+// `./page`.
 //
 // The application holds the connections, not the harness, and keeps them as long as it wants.
 
@@ -11,12 +12,31 @@ import {
   StreamableHTTPClientTransport,
   type Transport,
 } from '@modelcontextprotocol/client'
+import {
+  getToolUiResourceUri,
+  type McpUiResourceMeta,
+  RESOURCE_MIME_TYPE,
+} from '@modelcontextprotocol/ext-apps/app-bridge'
 import { Effect } from 'effect'
 
 import { ToolFailed } from '../failures.ts'
 import type { Meta, Part } from '../journal.ts'
 import type { ToolRequest, ToolRun, ToolsPort } from '../ports.ts'
 import type { ToolAnnotations, ToolSpec } from '../tools.ts'
+import {
+  checkCsp,
+  MCP_APPS_EXTENSION,
+  type McpAppDisplay,
+  type McpAppFailure,
+  type McpAppPage,
+  type McpAppTool,
+  type PageRequest,
+  type PageResult,
+  permissionsOf,
+  visibilityOf,
+} from './apps.ts'
+
+export * from './apps.ts'
 
 export type Fetch = (input: string | URL | Request, init?: RequestInit) => Promise<Response>
 
@@ -92,10 +112,37 @@ export type McpOptions = {
    * again with the answers. Without it, the servers are told that this client asks nothing.
    */
   questions?: boolean
+  /**
+   * Tells the servers that the application shows the pages of MCP Apps. A call to a tool that has
+   * a page then keeps, as the `display` of its result, what the page is shown with, and the model
+   * reads only the result's `content`. Without it, no tool has a page.
+   */
+  apps?: boolean
+}
+
+/**
+ * The part of MCP Apps that needs the connections. The application reads a page here to show it,
+ * and brings here what a page asks of its server, once it has decided that the request may run.
+ * Every failure is returned as a value, never thrown.
+ */
+export type McpApps = {
+  /** Reads the page `uri` of `server` and checks the addresses it declares. */
+  readPage: (server: string, uri: string) => Promise<McpAppPage | McpAppFailure>
+  /**
+   * Sends to `server` a request of a page that came from it. A tool call is refused unless the
+   * server offers the tool to pages and the application's `allow` and `deny` keep it.
+   */
+  forward: <R extends PageRequest>(
+    server: string,
+    request: R,
+    signal?: AbortSignal,
+  ) => Promise<PageResult<R['method']> | McpAppFailure>
 }
 
 /** The tools of every server, and a way to close the connections. */
 export type McpTools = ToolsPort & {
+  /** The part of MCP Apps that needs the connections; it refuses everything without `apps`. */
+  apps: McpApps
   /**
    * Tries again every server whose connection is closed or never opened, and resolves once each
    * attempt has ended, whether it succeeded or not. Listing never connects: a server's tools
@@ -125,11 +172,15 @@ export function annotations(declared: ToolAnnotations = {}): ToolAnnotations {
 
 const SEPARATOR = '__'
 
-type McpTool = {
-  name: string
-  description?: string
-  inputSchema: Record<string, unknown>
-  annotations?: ToolAnnotations
+type McpTool = McpAppTool & { annotations?: ToolAnnotations }
+
+/** The page of a tool, when the tool has one that reads as an address of MCP Apps. */
+function pageOf(tool: McpTool): string | undefined {
+  try {
+    return getToolUiResourceUri({ _meta: tool._meta })
+  } catch {
+    return undefined
+  }
 }
 
 type Content =
@@ -212,6 +263,7 @@ const STATE_ONLY_ROUNDS = 10
  * the question waits for its answer here.
  */
 type LiveCall = {
+  input: Record<string, unknown>
   result: Promise<CallResult>
   controller: AbortController
   asked?: { id: string; elicitation: McpElicitation; answer: (answer: McpAnswer) => void }
@@ -282,7 +334,12 @@ class Connection {
           versionNegotiation: { mode: 'auto' },
           // A question the server asks by answering a call is brought back to the harness.
           inputRequired: { autoFulfill: false },
-          ...(questions ? { capabilities: { elicitation: { form: {}, url: {} } } } : {}),
+          capabilities: {
+            ...(questions ? { elicitation: { form: {}, url: {} } } : {}),
+            ...(this.#options.apps === true
+              ? { extensions: { [MCP_APPS_EXTENSION]: { mimeTypes: [RESOURCE_MIME_TYPE] } } }
+              : {}),
+          },
           listChanged: {
             tools: {
               onChanged: (error, tools) => {
@@ -383,12 +440,10 @@ class Connection {
     }
     for (let round = 0; ; round++) {
       const controller = new AbortController()
-      const params = {
-        name,
-        arguments: (request.input ?? {}) as Record<string, unknown>,
-        ...retry,
-      }
+      const input = (request.input ?? {}) as Record<string, unknown>
+      const params = { name, arguments: input, ...retry }
       const live: LiveCall = {
+        input,
         controller,
         result: client.callTool(params, {
           signal: controller.signal,
@@ -473,10 +528,152 @@ class Connection {
         })
       }
       if (isInputRequiredResult(result)) return { inputRequired: result }
-      const output = await toParts(result)
-      return { type: 'done', output, ...(result.isError ? { isError: true } : {}) }
+      const display = this.#display(name, live.input, result)
+      // The structured content of a result that has a page is for the page alone.
+      const output = await toParts(display ? { content: result.content ?? [] } : result)
+      return {
+        type: 'done',
+        output,
+        ...(result.isError ? { isError: true } : {}),
+        ...(display ? { display } : {}),
+      }
     } finally {
       signal.removeEventListener('abort', abort)
+    }
+  }
+
+  /** What the page of the tool is shown with, when the application shows pages and it has one. */
+  #display(name: string, input: Record<string, unknown>, result: CallResult) {
+    if (this.#options.apps !== true) return undefined
+    const tool = this.#tools.find((t) => t.name === name)
+    const resourceUri = tool && pageOf(tool)
+    if (!tool || !resourceUri) return undefined
+    return {
+      type: 'mcp_app',
+      server: this.server.name,
+      resourceUri,
+      tool,
+      input,
+      result: result as McpAppDisplay['result'],
+    } satisfies McpAppDisplay
+  }
+
+  /** The connection for a request of a page, or why there is none. */
+  async #forPage(): Promise<Client | McpAppFailure> {
+    const server = this.server.name
+    if (this.#options.apps !== true) {
+      return {
+        _tag: 'AppsNotEnabled',
+        server,
+        message: `The MCP server ${server} was not told that this client shows pages.`,
+      }
+    }
+    try {
+      return await this.client()
+    } catch (error) {
+      return { _tag: 'ServerUnreachable', server, message: messageOf(error) }
+    }
+  }
+
+  /** A failure of a request that reached the server, told apart by whether the server answered. */
+  #failed(error: unknown): McpAppFailure {
+    const server = this.server.name
+    const code = (error as { code?: unknown } | null)?.code
+    return typeof code === 'number'
+      ? { _tag: 'ServerError', server, code, message: messageOf(error) }
+      : { _tag: 'ConnectionLost', server, message: messageOf(error) }
+  }
+
+  async readPage(uri: string): Promise<McpAppPage | McpAppFailure> {
+    const client = await this.#forPage()
+    if (!(client instanceof Client)) return client
+    const server = this.server.name
+    const notAPage = (message: string): McpAppFailure => ({
+      _tag: 'NotAPage',
+      server,
+      uri,
+      message,
+    })
+    if (!uri.startsWith('ui://')) return notAPage(`${uri} is not the address of a page.`)
+    let read: { contents: unknown[] }
+    try {
+      read = await client.readResource({ uri })
+    } catch (error) {
+      return this.#failed(error)
+    }
+    type Contents = {
+      uri?: string
+      mimeType?: string
+      text?: string
+      blob?: string
+      _meta?: { ui?: McpUiResourceMeta }
+    }
+    const contents = read.contents as Contents[]
+    const entry = contents.find((c) => c.uri === uri) ?? contents[0]
+    if (!entry) return notAPage(`The MCP server ${server} gave nothing for ${uri}.`)
+    if (entry.mimeType?.replaceAll(' ', '').toLowerCase() !== RESOURCE_MIME_TYPE) {
+      return notAPage(`${uri} is of type ${String(entry.mimeType)}, not ${RESOURCE_MIME_TYPE}.`)
+    }
+    let html: string
+    if (typeof entry.text === 'string') html = entry.text
+    else if (typeof entry.blob === 'string') {
+      try {
+        const bytes = Uint8Array.from(atob(entry.blob), (c) => c.charCodeAt(0))
+        html = new TextDecoder('utf-8', { fatal: true }).decode(bytes)
+      } catch {
+        return notAPage(`${uri} is not text in UTF-8.`)
+      }
+    } else return notAPage(`${uri} has no content.`)
+    const ui = entry._meta?.ui ?? {}
+    const { csp, refused } = checkCsp(ui.csp)
+    return {
+      server,
+      uri,
+      html,
+      csp,
+      refused,
+      permissions: permissionsOf(ui.permissions),
+      ...(typeof ui.domain === 'string' ? { domain: ui.domain } : {}),
+      ...(typeof ui.prefersBorder === 'boolean' ? { prefersBorder: ui.prefersBorder } : {}),
+      ...(Array.isArray(ui.availableDisplayModes)
+        ? { displayModes: ui.availableDisplayModes }
+        : {}),
+      ...(typeof ui.preferredDisplayMode === 'string'
+        ? { preferredDisplayMode: ui.preferredDisplayMode }
+        : {}),
+    }
+  }
+
+  async forward(request: PageRequest, signal?: AbortSignal): Promise<unknown> {
+    const client = await this.#forPage()
+    if (!(client instanceof Client)) return client
+    const options = signal ? { signal } : {}
+    try {
+      switch (request.method) {
+        case 'tools/call': {
+          const { name } = request.params
+          const tool = this.#tools.find((t) => t.name === name)
+          if (!tool || !offered(this.server, name) || !visibilityOf(tool).includes('app')) {
+            return {
+              _tag: 'NotOfferedToPages',
+              server: this.server.name,
+              tool: name,
+              message: `The MCP server ${this.server.name} does not offer ${name} to its pages.`,
+            } satisfies McpAppFailure
+          }
+          return await client.callTool({ name, arguments: request.params.arguments ?? {} }, options)
+        }
+        case 'resources/read':
+          return await client.readResource(request.params, options)
+        case 'resources/list':
+          return await client.listResources(request.params, options)
+        case 'resources/templates/list':
+          return await client.listResourceTemplates(request.params, options)
+        case 'prompts/list':
+          return await client.listPrompts(request.params, options)
+      }
+    } catch (error) {
+      return this.#failed(error)
     }
   }
 
@@ -501,6 +698,12 @@ const failed = (text: string): ToolRun => ({
   isError: true,
 })
 
+const unknownServer = (server: string): McpAppFailure => ({
+  _tag: 'UnknownServer',
+  server,
+  message: `No MCP server is named ${server}.`,
+})
+
 function offered(server: McpServer, name: string) {
   if (server.allow && !server.allow.includes(name)) return false
   return !server.deny?.includes(name)
@@ -522,7 +725,7 @@ export async function connectMcp(
     connections.flatMap((connection) => {
       const { server } = connection
       return connection.tools
-        .filter((t) => offered(server, t.name))
+        .filter((t) => offered(server, t.name) && visibilityOf(t).includes('model'))
         .map((t) => ({
           connection,
           tool: t.name,
@@ -536,7 +739,17 @@ export async function connectMcp(
           } satisfies ToolSpec,
         }))
     })
+  const named = (server: string) => connections.find((c) => c.server.name === server)
   return {
+    apps: {
+      readPage: async (server, uri) =>
+        (await named(server)?.readPage(uri)) ?? unknownServer(server),
+      forward: async (server, request, signal) => {
+        const connection = named(server)
+        if (!connection) return unknownServer(server)
+        return (await connection.forward(request, signal)) as PageResult<(typeof request)['method']>
+      },
+    },
     list: () => Effect.sync(() => tools().map((t) => t.spec)),
     run: (request) =>
       Effect.tryPromise({

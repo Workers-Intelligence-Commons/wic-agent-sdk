@@ -157,6 +157,8 @@ export type ItemBody =
   /**
    * What the provider receives for a call: the result of an awaited call, or the receipt of a
    * background one. `trust` is that of whoever produced the result, when the input named it.
+   * `display` is what the tool gave for the application to show, such as the data of an MCP Apps
+   * page: it stays beside `output` and never reaches the model.
    */
   | {
       kind: 'tool_result'
@@ -165,12 +167,20 @@ export type ItemBody =
       isError?: boolean
       receipt?: true
       trust?: Trust
+      display?: unknown
     }
   /**
    * The outcome of a background call, after its receipt. `trust` is that of whoever produced the
-   * outcome, when the input named it.
+   * outcome, when the input named it. `display` is as on `tool_result`.
    */
-  | { kind: 'tool_outcome'; callId: string; output: Part[]; isError?: boolean; trust?: Trust }
+  | {
+      kind: 'tool_outcome'
+      callId: string
+      output: Part[]
+      isError?: boolean
+      trust?: Trust
+      display?: unknown
+    }
   | { kind: 'interrupted' }
   /** A resume that lifted a spent model-call budget or a failed model call. */
   | { kind: 'resumed' }

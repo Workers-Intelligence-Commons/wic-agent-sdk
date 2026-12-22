@@ -7,12 +7,14 @@
     ".": "./src/index.ts",
     "./mcp": "./src/mcp/index.ts",
     "./mcp/node": "./src/mcp/node.ts",
+    "./mcp/page": "./src/mcp/page.ts",
     "./skills": "./src/skills/index.ts",
     "./permissions": "./src/permissions/index.ts"
   },
   "dependencies": {
     "@cfworker/json-schema": "4.1.8",
     "@modelcontextprotocol/client": "2.4.0",
+    "@modelcontextprotocol/ext-apps": "2.2.0",
     "effect": "4.2.0",
     "yaml": "2.9.1"
   },

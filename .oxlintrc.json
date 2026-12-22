@@ -9,7 +9,7 @@
     "no-underscore-dangle": [
       "error",
       {
-        "allow": ["_tag"]
+        "allow": ["_tag", "_meta"]
       }
     ]
   },

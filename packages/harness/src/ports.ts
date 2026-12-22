@@ -75,13 +75,14 @@ export type ToolRequest = {
 export type ToolAnswered = { question: unknown; state?: unknown; answer: unknown }
 
 /**
- * `running`: the outcome arrives later, as an input to `send`. `question`: the tool needs an
- * answer before it can finish; the harness writes the question, the call waits for a `tool_answer`
- * input, and then runs again with `answered`. `question` and `state` must be JSON, because the
- * journal keeps them.
+ * `done`: `output` goes to the model; `display` is what the tool gives for the application to show,
+ * which the harness keeps beside the output and never sends to the model. `running`: the outcome
+ * arrives later, as an input to `send`. `question`: the tool needs an answer before it can finish;
+ * the harness writes the question, the call waits for a `tool_answer` input, and then runs again
+ * with `answered`. `display`, `question` and `state` must be JSON, because the journal keeps them.
  */
 export type ToolRun =
-  | { type: 'done'; output: Part[]; isError?: boolean }
+  | { type: 'done'; output: Part[]; isError?: boolean; display?: unknown }
   | { type: 'running' }
   | { type: 'question'; question: unknown; state?: unknown }
 
