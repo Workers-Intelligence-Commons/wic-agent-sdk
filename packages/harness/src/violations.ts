@@ -14,9 +14,11 @@ export type JournalViolation =
   | { _tag: 'ReceiptForAwaitedCall'; callId: string }
   | { _tag: 'OutcomeWithoutReceipt'; callId: string }
   | { _tag: 'SeveralOutcomes'; callId: string }
+  /** A function was called by a script that the journal does not hold, or that had ended. */
+  | { _tag: 'FunctionWithoutScript'; callId: string }
   | {
       _tag: 'ItemWithoutCall'
-      kind: 'permission' | 'tool_running' | 'tool_question' | 'tool_answer'
+      kind: 'permission' | 'tool_running' | 'tool_question' | 'tool_answer' | 'script_paused'
       callId: string
     }
 
@@ -44,6 +46,14 @@ export function journalViolations(items: readonly Item[]): JournalViolation[] {
         if (calls.has(item.callId)) out.push({ _tag: 'DuplicateCallId', callId: item.callId })
         calls.set(item.callId, { mode: item.mode })
         break
+      case 'function_call': {
+        const script = calls.get(item.within)
+        if (!script || script.result)
+          out.push({ _tag: 'FunctionWithoutScript', callId: item.callId })
+        if (calls.has(item.callId)) out.push({ _tag: 'DuplicateCallId', callId: item.callId })
+        calls.set(item.callId, { mode: 'awaited' })
+        break
+      }
       case 'tool_result': {
         const call = calls.get(item.callId)
         if (!call) out.push({ _tag: 'ResultWithoutCall', callId: item.callId })
@@ -62,6 +72,7 @@ export function journalViolations(items: readonly Item[]): JournalViolation[] {
         break
       }
       case 'permission':
+      case 'script_paused':
       case 'tool_running':
       case 'tool_question':
       case 'tool_answer':

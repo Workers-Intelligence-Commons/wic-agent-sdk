@@ -7,6 +7,8 @@ import type {
   ToolSpec,
 } from './journal.ts'
 
+import { LIST_FUNCTIONS, RUN_SCRIPT } from './state.ts'
+
 export type { ToolAnnotations, ToolSpec } from './journal.ts'
 
 /** The argument through which the model chooses a background call, when a tool allows both. */
@@ -50,6 +52,104 @@ export const CALL_TOOL: ToolSpec = {
   modes: ['awaited', 'background'],
 }
 
+export const LIST_FUNCTIONS_TOOL: ToolSpec = {
+  name: LIST_FUNCTIONS,
+  description: `List the functions you can call from ${RUN_SCRIPT}. Without arguments, you get all of them in short form. Before you call a function, get its input schema by giving its name in names.`,
+  inputSchema: {
+    type: 'object',
+    properties: {
+      query: { type: 'string', description: 'Words to look for in the names and descriptions.' },
+      names: {
+        type: 'array',
+        items: { type: 'string' },
+        description: 'Names of the functions to describe in full.',
+      },
+    },
+  },
+  modes: ['awaited'],
+}
+
+export const RUN_SCRIPT_TOOL: ToolSpec = {
+  name: RUN_SCRIPT,
+  description: [
+    `Run a JavaScript script that calls your functions. Find them with ${LIST_FUNCTIONS}.`,
+    'The script is the body of an async function. Call a function with await functions.name(input), where input is one object, or await functions["name"](input) when the name is not a plain identifier. Use Promise.all to make several calls at once.',
+    'A function returns its result as text: when that text is JSON, read it with JSON.parse. When a call fails or is refused, it throws an error that says why.',
+    'End with return value. You see only that value, so return what you need and nothing more.',
+    'The script has the JavaScript language and your functions, and nothing else: no imports, network, files, timers or console.',
+  ].join('\n'),
+  inputSchema: {
+    type: 'object',
+    properties: { script: { type: 'string', description: 'The JavaScript to run.' } },
+    required: ['script'],
+  },
+  modes: ['awaited'],
+}
+
+const SAY_FUNCTION =
+  'Your other text is private: call functions.say({ text }) to say something to the person.'
+
+/** The two tools of the script mode. In the private mode, `say` is one of the functions. */
+const scriptTools = (freeText: FreeText): ToolSpec[] => [
+  LIST_FUNCTIONS_TOOL,
+  freeText === 'private'
+    ? { ...RUN_SCRIPT_TOOL, description: `${RUN_SCRIPT_TOOL.description}\n${SAY_FUNCTION}` }
+    : RUN_SCRIPT_TOOL,
+]
+
+/** The functions a script can call: the application's tools and, in the private mode, `say`. */
+export const scriptFunctions = (
+  specs: readonly ToolSpec[],
+  freeText: FreeText,
+): readonly ToolSpec[] =>
+  freeText === 'private' ? [SAY_TOOL, ...specs.filter((s) => s.name !== SAY_TOOL.name)] : specs
+
+/** Characters of a description kept in the short form of the list. */
+const SHORT_DESCRIPTION = 100
+
+function shortForm(spec: ToolSpec): string {
+  const line = spec.description.trim().split('\n', 1)[0] ?? ''
+  const sentence = /^.*?[.!?](?=\s|$)/u.exec(line)?.[0] ?? line
+  const chars = Array.from(sentence)
+  const short =
+    chars.length > SHORT_DESCRIPTION ? `${chars.slice(0, SHORT_DESCRIPTION).join('')}…` : sentence
+  return short === '' ? spec.name : `${spec.name}: ${short}`
+}
+
+const fullForm = (spec: ToolSpec): string =>
+  `${spec.name}: ${spec.description}\nInput: ${JSON.stringify(spec.inputSchema)}`
+
+/**
+ * What `list_functions` returns, within `room` characters when it can: the functions given by name
+ * in full, or those that match the query, or all of them, in short form, then by name alone when
+ * the short form is too long.
+ */
+export function functionList(specs: readonly ToolSpec[], input: unknown, room: number): string {
+  const { query, names } = asRecord(input) ?? {}
+  if (Array.isArray(names) && names.length > 0) {
+    const asked = [...new Set(names.filter((n) => typeof n === 'string'))]
+    return asked
+      .map((name) => {
+        const spec = specs.find((s) => s.name === name)
+        return spec ? fullForm(spec) : `There is no function named ${name}.`
+      })
+      .join('\n\n')
+  }
+  const searched = typeof query === 'string' && query.trim() !== ''
+  const found = searched
+    ? searchTools(specs, query)
+    : specs.toSorted((a, b) => (a.name < b.name ? -1 : 1))
+  if (found.length === 0) return searched ? 'No function matches.' : 'There is no function.'
+  const count = searched
+    ? `${found.length} of ${specs.length} functions`
+    : `${found.length} functions`
+  const list = [`${count}:`, ...found.map(shortForm)].join('\n')
+  if (list.length <= room) return list
+  return `${count}, by name only because the list is long. Give words in query to narrow it.\n${found
+    .map((s) => s.name)
+    .join('\n')}`
+}
+
 /** The tool as the model sees it: a tool that allows both modes gets the background argument. */
 export function presentTool(spec: ToolSpec): PresentedTool {
   const both = spec.modes.includes('awaited') && spec.modes.includes('background')
@@ -79,13 +179,15 @@ function withBackgroundArgument(schema: JSONSchema): JSONSchema {
 
 /**
  * The tool list sent to the model for the whole conversation. In the open mode, the application's
- * tools are reached through search and call, so the list stays the same as tools are added.
+ * tools are reached through search and call, and in the script mode through a script, so the list
+ * stays the same as tools are added.
  */
 export function presentedTools(
   freeText: FreeText,
   toolMode: ToolMode,
   tools: readonly ToolSpec[],
 ): PresentedTool[] {
+  if (toolMode === 'script') return scriptTools(freeText).map(presentTool)
   const own = toolMode === 'open' ? [SEARCH_TOOL, CALL_TOOL] : tools
   return [...own, ...(freeText === 'private' ? [SAY_TOOL] : [])].map(presentTool)
 }

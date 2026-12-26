@@ -33,6 +33,7 @@
         "@modelcontextprotocol/client": "2.4.0",
         "@modelcontextprotocol/ext-apps": "2.2.0",
         "effect": "4.2.0",
+        "quickjs-wasi": "3.11.0",
         "yaml": "2.9.1",
       },
       "devDependencies": {
@@ -268,6 +269,8 @@
     "pkce-challenge": ["pkce-challenge@5.0.2", "", {}, "sha512-vCc54+qyIfKC5e2UN28AZKElwqjLINgiIV3RKI8pDu93TjaAJoB3QrgMzEBouy8yOKsXVXdAinO1QArJf9x5WA=="],
 
     "prompts": ["prompts@2.4.2", "", { "dependencies": { "kleur": "^3.0.3", "sisteransi": "^1.0.5" } }, "sha512-NxNv/kLguCA7p3jE8oL2aEBsrJWgAakBpgmgK6lpPWV+WuOmY6r2/zbAVnP+T8bQlA0nzHXSJSJW0Hq7ylaD2Q=="],
+
+    "quickjs-wasi": ["quickjs-wasi@3.11.0", "", {}, "sha512-LGEyQtRQvE9d0gJAoQaHnuh3jIPjbosgkexFuJVqN4Yj5yNtRyIHGnTiifnXL0IIGMu9Ejf3dcO9CNPFIs1YlQ=="],
 
     "rechoir": ["rechoir@0.8.0", "", { "dependencies": { "resolve": "^1.20.0" } }, "sha512-/vxpCXddiX8NGfGO/mTafwjq4aFa/71pvamip0++IQk3zG8cbCj0fifNPrjjF1XMXUne91jL9OoxmdykoEtifQ=="],
 

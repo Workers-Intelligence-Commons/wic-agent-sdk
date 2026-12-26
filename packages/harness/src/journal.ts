@@ -44,8 +44,11 @@ export const REASONING_LEVELS: readonly ReasoningLevel[] = [
 /** `direct`: the assistant's free text is shown to the person. `private`: only `say` reaches them. */
 export type FreeText = 'direct' | 'private'
 
-/** `fixed`: the tool list never changes. `open`: tools are reached through search and call. */
-export type ToolMode = 'fixed' | 'open'
+/**
+ * `fixed`: the tool list never changes. `open`: tools are reached through search and call.
+ * `script`: tools are functions that a script calls.
+ */
+export type ToolMode = 'fixed' | 'open' | 'script'
 
 /**
  * An awaited call gets its result before the model goes on. A background call gets a receipt at
@@ -112,7 +115,7 @@ export type ItemBody =
       /**
        * In the fixed mode, the application's tools as declared when the conversation opened: their
        * annotations and metadata go to the permissions port for the whole conversation. Empty in
-       * the open mode, where tools are listed again at each call.
+       * the open and script modes, where tools are listed again at each call.
        */
       specs: ToolSpec[]
     }
@@ -141,6 +144,17 @@ export type ItemBody =
       mode: CallMode
       usage?: ModelUsage
     }
+  /**
+   * A function that a script called: a tool call in full, which the model does not see. `within` is
+   * the call of the script. The items that follow a tool call follow it too, under its `callId`,
+   * and its `tool_result` is what the script receives.
+   */
+  | { kind: 'function_call'; callId: string; within: string; tool: string; input: unknown }
+  /**
+   * The script received every result written before this item, and waits for others. `image` is the
+   * SHA-256, in hexadecimal, of the image its engine gave of it.
+   */
+  | { kind: 'script_paused'; callId: string; image?: string }
   | ({ kind: 'permission'; callId: string } & PermissionAnswer)
   /**
    * The call was handed to where it runs, and its outcome arrives later as an input. `deadline` is

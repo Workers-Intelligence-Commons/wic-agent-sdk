@@ -1,7 +1,7 @@
 // The decision logic: from the state of a conversation and what just happened, the items to append
 // and the next thing to do. Pure: no clock, no randomness, no I/O.
 
-import { deterministicUuid } from './ids.ts'
+import { canonicalJson, deterministicUuid } from './ids.ts'
 import type {
   FreeText,
   Item,
@@ -15,12 +15,15 @@ import type {
   ToolMode,
   Trust,
 } from './journal.ts'
-import { type CallState, findCall, isOpen, openCalls, type State } from './state.ts'
+import { DEFAULT_SCRIPT_LIMITS, type ScriptLimits } from './script-job.ts'
+import { type CallState, findCall, isOpen, openCalls, scriptResults, type State } from './state.ts'
 import {
   CALL_TOOL,
   callMode,
+  LIST_FUNCTIONS_TOOL,
   presentedTools,
   reachedTool,
+  RUN_SCRIPT_TOOL,
   SAY_TOOL,
   type ToolSpec,
   withoutBackground,
@@ -94,11 +97,19 @@ export type Limits = {
   waitMs?: number
   /** Size of the model view, in characters, beyond which the past is summarized. */
   compactAbove?: number
+  /** What one script of the script mode may use, where it differs from the default limits. */
+  script?: Partial<ScriptLimits>
 }
 
 export type InputFailure =
   | { _tag: 'UnknownCall'; callId: string }
   | { _tag: 'InvalidInput'; message: string }
+
+/** The limits of a script, each one given or by default. */
+export const scriptLimits = (limits: Limits): ScriptLimits => ({
+  ...DEFAULT_SCRIPT_LIMITS,
+  ...limits.script,
+})
 
 /** The items an input appends. An input already in the journal, or no longer relevant, appends none. */
 export type Accepted = { items: Item[] } | { failure: InputFailure }
@@ -138,6 +149,20 @@ export type Report = (
    * may run, from its tool's `backgroundLimitMs`.
    */
   | { type: 'tool_running'; callId: string; limitMs?: number }
+  /**
+   * The script waits for its calls: `calls` are those it has just made, and `image` is the SHA-256
+   * of the image the engine gave.
+   */
+  | {
+      type: 'script_waiting'
+      callId: string
+      calls: readonly { name: string; input: unknown }[]
+      image?: string | undefined
+    }
+  /** The call of a script does not fit the tools there are, so it reaches none. */
+  | { type: 'call_rejected'; callId: string; error: string }
+  | { type: 'script_done'; callId: string; value: unknown }
+  | { type: 'script_failed'; callId: string; message: string }
   /** The tool needs an answer before it can finish; the call waits for a `tool_answer` input. */
   | { type: 'tool_question'; callId: string; question: unknown; state?: unknown }
   | { type: 'summary'; from: string; to: string; summary: string; usage?: ModelUsage | undefined }
@@ -165,6 +190,7 @@ export type Next =
   | { type: 'write'; items: Item[] }
   | { type: 'check_permission'; call: CallState }
   | { type: 'run_tool'; call: CallState }
+  | { type: 'run_script'; call: CallState }
   | { type: 'summarize'; from: string; to: string; view: ViewEntry[] }
   | {
       type: 'call_model'
@@ -265,6 +291,83 @@ function outcomeItems(
   close(w, call, truncate(output, limits.resultChars), isError === true, trust, display)
 }
 
+/** Characters kept of what a script is told about a call that reached no tool. */
+const REJECTION_CHARS = 2_000
+
+/** Text of a result, as a script receives it and as its limits count it. */
+export const outputText = (output: readonly Part[]): string =>
+  output.every((p) => p.type === 'text')
+    ? output.map((p) => p.text).join('\n')
+    : canonicalJson(output)
+
+/**
+ * The result of a function a script called, whole: a script reads all of it, and a cut would break
+ * the data it holds. One that passes what the script may still receive becomes an error.
+ */
+function functionResult(
+  state: State,
+  within: string,
+  output: Part[],
+  limits: Limits,
+): { output: Part[]; isError?: true } {
+  const received = scriptResults(state, within).reduce(
+    (sum, r) => sum + outputText(r.item.output).length,
+    0,
+  )
+  const size = outputText(output).length
+  const max = scriptLimits(limits).answersChars
+  if (received + size <= max) return { output }
+  const message = `The call was made, but its result holds ${size} characters, and the results of one script may hold ${max} together, of which ${received} are used. Ask for less, or use another script.`
+  return { output: text(message), isError: true }
+}
+
+/**
+ * What the functions of a script may have done, for the model, which sees only the end of the
+ * script. A call that was allowed and has no outcome may have reached its tool, so it counts.
+ */
+function callsMade(state: State, script: CallState): string {
+  const counts = new Map<string, { made: number; failed: number; open: number }>()
+  const failed = new Set(
+    scriptResults(state, script.callId).flatMap((r) => (r.item.isError ? [r.item.callId] : [])),
+  )
+  for (const call of state.calls) {
+    if (call.within !== script.callId) continue
+    const isDone = call.result === 'final'
+    const said = call.permission === 'unchecked' && isDone && !failed.has(call.callId)
+    if (call.permission !== 'allow' && !said) continue
+    const count = counts.get(call.tool) ?? { made: 0, failed: 0, open: 0 }
+    count.made++
+    if (failed.has(call.callId)) count.failed++
+    if (!isDone) count.open++
+    counts.set(call.tool, count)
+  }
+  if (counts.size === 0) return 'None of its functions had run.'
+  const list = [...counts].map(([tool, { made, failed: errors, open }]) => {
+    const notes = [
+      errors > 0 ? `${errors} failed` : '',
+      open > 0 ? `${open} without outcome, which may have taken effect` : '',
+    ]
+    const detail = [`${made} ${made === 1 ? 'call' : 'calls'}`, ...notes].filter(Boolean)
+    return `${tool} (${detail.join(', ')})`
+  })
+  return `Before that, it had called: ${list.join('; ')}.`
+}
+
+/** Ends a script that has no result, and the calls it still had. */
+function failScript(
+  w: ReturnType<typeof writer>,
+  state: State,
+  script: CallState,
+  message: string,
+  limits: Limits,
+) {
+  for (const call of openCalls(state)) {
+    if (call.within === script.callId) close(w, call, text('The script ended before.'), true)
+  }
+  const output = text(`${message}\n${callsMade(state, script)}`)
+  close(w, script, truncate(output, limits.resultChars), true)
+}
+
 function budgetSpent(state: State, limits: Limits): boolean {
   return limits.modelCalls !== undefined && state.modelCalls >= limits.modelCalls
 }
@@ -276,7 +379,10 @@ function budgetSpent(state: State, limits: Limits): boolean {
 function interruptItems(w: ReturnType<typeof writer>, state: State) {
   const stopped = state.calls.filter((c) => isOpen(c) && !(c.result === 'receipt' && c.running))
   if (stopped.length === 0 && !state.needsAnswer) return
-  for (const call of stopped) close(w, call, text('Interrupted.'), true)
+  for (const call of stopped) {
+    const made = call.script ? ` ${callsMade(state, call)}` : ''
+    close(w, call, text(`Interrupted.${made}`), true)
+  }
   w.add({ kind: 'interrupted' })
 }
 
@@ -362,7 +468,14 @@ export function accept(
     case 'tool_outcome': {
       const call = findCall(state, input.callId)
       if (!call) return { failure: { _tag: 'UnknownCall', callId: input.callId } }
-      outcomeItems(w, call, input.output, input.isError, limits, input.trust)
+      // The outcome of a script comes from its engine alone.
+      if (call.script) break
+      if (call.within === undefined) {
+        outcomeItems(w, call, input.output, input.isError, limits, input.trust)
+      } else if (call.permission === 'allow') {
+        const result = functionResult(state, call.within, input.output, limits)
+        close(w, call, result.output, result.isError ?? input.isError === true, input.trust)
+      }
       break
     }
     case 'permission': {
@@ -478,6 +591,49 @@ function responseItems(
   }
 }
 
+/** The calls a script has just made, then the note that it waits. */
+function scriptItems(
+  w: ReturnType<typeof writer>,
+  state: State,
+  script: CallState,
+  report: Extract<Report, { type: 'script_waiting' }>,
+) {
+  const conversationId = state.opened?.conversationId ?? ''
+  const before = state.calls.filter((c) => c.within === script.callId).length
+  report.calls.forEach(({ name, input }, i) => {
+    const index = before + i
+    const callId = deterministicUuid(['wic/function-call/1', conversationId, script.callId, index])
+    w.add({ kind: 'function_call', callId, within: script.callId, tool: name, input })
+  })
+  w.add({
+    kind: 'script_paused',
+    callId: script.callId,
+    ...(report.image !== undefined ? { image: report.image } : {}),
+  })
+}
+
+/** Why the tools a conversation has now cannot take the call of a script; undefined when one can. */
+export function functionErrors(
+  call: Pick<CallState, 'tool' | 'input'>,
+  spec: ToolSpec | undefined,
+): string | undefined {
+  return spec
+    ? inputErrors(spec.inputSchema, call.input)
+    : `There is no function named ${call.tool}. ${LIST_FUNCTIONS_TOOL.name} lists them.`
+}
+
+/** Closes the call of a script that its tool never received. */
+function rejectCall(
+  w: ReturnType<typeof writer>,
+  state: State,
+  call: CallState,
+  error: string,
+  limits: Limits,
+) {
+  const said = truncate(text(error), REJECTION_CHARS)
+  close(w, call, functionResult(state, call.within ?? '', said, limits).output, true)
+}
+
 /** The items that the result of the harness's own work appends. */
 export function record(state: State, report: Report, limits: Limits = {}): Item[] {
   const w = writer(state, state.opened?.conversationId ?? '', report.at)
@@ -518,15 +674,51 @@ export function record(state: State, report: Report, limits: Limits = {}): Item[
       break
     case 'tool_done': {
       const call = findCall(state, report.callId)
-      if (call) {
+      if (!call) break
+      if (call.within === undefined) {
         outcomeItems(w, call, report.output, report.isError, limits, undefined, report.display)
+      } else if (call.permission === 'allow') {
+        const result = functionResult(state, call.within, report.output, limits)
+        const isError = result.isError ?? report.isError === true
+        close(w, call, result.output, isError, undefined, report.display)
       }
+      break
+    }
+    case 'script_waiting': {
+      const script = findCall(state, report.callId)
+      if (script?.script && isOpen(script)) scriptItems(w, state, script, report)
+      break
+    }
+    case 'call_rejected': {
+      const call = findCall(state, report.callId)
+      if (call?.within === undefined || call.permission !== 'unchecked') break
+      if (call.result === 'none') rejectCall(w, state, call, report.error, limits)
+      break
+    }
+    case 'script_done': {
+      const script = findCall(state, report.callId)
+      if (!script?.script) break
+      const { value } = report
+      const output =
+        value === undefined
+          ? 'The script ended without returning a value.'
+          : typeof value === 'string'
+            ? value
+            : JSON.stringify(value)
+      outcomeItems(w, script, text(output), false, limits)
+      break
+    }
+    case 'script_failed': {
+      const script = findCall(state, report.callId)
+      if (script?.script && isOpen(script)) failScript(w, state, script, report.message, limits)
       break
     }
     case 'tool_running': {
       const call = findCall(state, report.callId)
       if (call?.permission === 'allow' && !call.running && isOpen(call)) {
-        const limited = call.mode === 'background' && report.limitMs !== undefined
+        // A script waits for a call of either kind, so the limit of its background calls holds too.
+        const limited =
+          (call.mode === 'background' || call.within !== undefined) && report.limitMs !== undefined
         w.add({
           kind: 'tool_running',
           callId: call.callId,
@@ -575,7 +767,8 @@ function reasoningOf(state: State): ReasoningLevel | undefined {
  * wait.
  */
 function deadlineOf(call: CallState, limits: Limits): number | undefined {
-  if (call.mode === 'background' && call.result === 'receipt' && call.running) {
+  const background = call.mode === 'background' && call.result === 'receipt'
+  if (call.running && (background || call.deadline !== undefined)) {
     return call.deadline === undefined ? undefined : Date.parse(call.deadline)
   }
   if (limits.waitMs === undefined || call.waitingSince === undefined) return undefined
@@ -583,7 +776,8 @@ function deadlineOf(call: CallState, limits: Limits): number | undefined {
 }
 
 function waitFor(state: State, limits: Limits): FinalState {
-  const open = openCalls(state)
+  // A script waits for its calls, and only for them.
+  const open = openCalls(state).filter((c) => !c.script)
   const callIds = open.map((c) => c.callId)
   const ends = open.flatMap((c) => {
     const end = deadlineOf(c, limits)
@@ -612,10 +806,15 @@ export function next(state: State, at: string, limits: Limits = {}, room?: numbe
   if (w.items.length > 0) return { type: 'write', items: w.items }
 
   const unknown = state.calls.find(
-    (c) => c.result === 'none' && !opened.tools.some((t) => t.name === c.tool),
+    (c) =>
+      c.result === 'none' && c.within === undefined && !opened.tools.some((t) => t.name === c.tool),
   )
   if (unknown) {
-    close(w, unknown, text(`There is no tool named ${unknown.tool}.`), true)
+    const hint =
+      opened.toolMode === 'script'
+        ? ` Call a function from a script, with ${RUN_SCRIPT_TOOL.name}.`
+        : ''
+    close(w, unknown, text(`There is no tool named ${unknown.tool}.${hint}`), true)
     return { type: 'write', items: w.items }
   }
 
@@ -626,7 +825,9 @@ export function next(state: State, at: string, limits: Limits = {}, room?: numbe
       isSay(c) && c.result === 'none' && (c.permission === 'unchecked' || c.permission === 'allow'),
   )
   if (said) {
-    close(w, said, text('Said.'), false)
+    const error = said.within === undefined ? undefined : functionErrors(said, SAY_TOOL)
+    if (error) rejectCall(w, state, said, error, limits)
+    else close(w, said, text('Said.'), false)
     return { type: 'write', items: w.items }
   }
 
@@ -638,10 +839,15 @@ export function next(state: State, at: string, limits: Limits = {}, room?: numbe
       c.permission === 'allow' &&
       !c.running &&
       !c.asking &&
+      !c.script &&
       !isSay(c) &&
       (c.mode === 'awaited' ? c.result === 'none' : c.result === 'receipt' && !c.outcome),
   )
   if (runnable) return { type: 'run_tool', call: runnable }
+
+  // A script goes on once every call that can run now has run, so that it goes on fewer times.
+  const script = state.calls.find((c) => c.result === 'none' && c.script?.due)
+  if (script) return { type: 'run_script', call: script }
 
   // A provider must get a result for every call before the model is called again.
   if (state.calls.some((c) => c.result === 'none')) {

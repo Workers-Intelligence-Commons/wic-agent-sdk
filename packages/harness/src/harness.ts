@@ -21,6 +21,7 @@ import {
   ModelFailed,
   PermissionsFailed,
   type PortName,
+  ScriptsFailed,
   type SendFailure,
   ToolFailed,
 } from './failures.ts'
@@ -35,6 +36,10 @@ import {
   Permissions,
   type PermissionRequest,
   type PermissionsPort,
+  type ScriptImageRef,
+  type ScriptImagesPort,
+  type ScriptMode,
+  Scripts,
   type ToolRequest,
   type ToolRun,
   Tools,
@@ -58,6 +63,11 @@ export type HarnessOptions = HarnessConfig & {
   skills?: { instructions: string; tools: ToolsPort }
   permissions: PermissionsAdapter
   journal: JournalAdapter
+  /**
+   * What the script mode needs, from the entry point under `./script` that fits where the
+   * application runs. Without it, no conversation can open in the script mode.
+   */
+  script?: ScriptMode
 }
 
 /** The last event of a call to `send` on the promise side, when it failed. */
@@ -97,15 +107,16 @@ function failureOf<E>(cause: Cause.Cause<E>): E | AdapterCrashed {
 }
 
 export function createHarness(options: HarnessOptions): Harness {
-  const { model, tools, skills, permissions, journal, ...base } = options
+  const { model, tools, skills, permissions, journal, script, ...base } = options
   const instructions = [base.instructions, skills?.instructions].filter(Boolean).join('\n\n')
   const config: HarnessConfig = { ...base, ...(instructions ? { instructions } : {}) }
   const ownTools = toolsFromPromise(tools)
-  const context = Context.make(Model, modelFromPromise(model)).pipe(
+  const ports = Context.make(Model, modelFromPromise(model)).pipe(
     Context.add(Tools, skills ? combineTools(ownTools, skills.tools) : ownTools),
     Context.add(Permissions, permissionsFromPromise(permissions)),
     Context.add(Journal, journalFromPromise(journal)),
   )
+  const context = script ? Context.add(ports, Scripts, script) : ports
   // Both entry points report a defect, in an adapter or in the harness, as `AdapterCrashed`.
   const effectSend = (conversationId: string, input: Input, sendOptions?: SendOptions) =>
     send(config, conversationId, input, sendOptions).pipe(
@@ -314,5 +325,24 @@ export function journalFromPromise(adapter: JournalAdapter): JournalPort {
       (_signal, conversationId: string, itemId: string, meta: Meta | undefined) =>
         adapter.setMeta(conversationId, itemId, meta),
     ),
+  }
+}
+
+export type PromiseScriptImages = {
+  save: (ref: ScriptImageRef, image: Uint8Array) => Promise<void>
+  load: (ref: ScriptImageRef) => Promise<Uint8Array | undefined>
+  remove: (ref: ScriptImageRef) => Promise<void>
+}
+export type ScriptImagesAdapter = Either<PromiseScriptImages, ScriptImagesPort>
+
+/** Wraps a promise-based place for images; the methods of an Effect one keep their Effects. */
+export function scriptImagesFromPromise(adapter: ScriptImagesAdapter): ScriptImagesPort {
+  const known = { ScriptsFailed }
+  return {
+    save: fromEither('scripts', known, (_signal, ref: ScriptImageRef, image: Uint8Array) =>
+      adapter.save(ref, image),
+    ),
+    load: fromEither('scripts', known, (_signal, ref: ScriptImageRef) => adapter.load(ref)),
+    remove: fromEither('scripts', known, (_signal, ref: ScriptImageRef) => adapter.remove(ref)),
   }
 }

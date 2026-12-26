@@ -119,6 +119,8 @@ export function conversation(
         compactedSince = requests.length
         const summary = `summary of ${step.view.length} entries`
         items = record(state, { type: 'summary', from: step.from, to: step.to, summary, at })
+      } else if (step.type === 'run_script') {
+        throw new Error('this driver runs no script: scripts are tested through `send`')
       } else {
         const request: Request = {
           view: step.view,

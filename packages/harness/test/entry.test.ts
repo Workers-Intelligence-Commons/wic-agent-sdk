@@ -8,6 +8,9 @@ const entries: Record<string, string[]> = {
   '/mcp': ['connectMcp'],
   '/mcp/node': ['stdioServer'],
   '/skills': ['skillsKit'],
+  '/script': ['isolateScripts'],
+  '/script/node': ['processScripts'],
+  '/script/node/child': ['serveScript'],
   '/permissions': ['rulesPermissions', 'decidePermission'],
 }
 

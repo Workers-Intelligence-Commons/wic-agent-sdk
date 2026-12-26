@@ -2,6 +2,10 @@
 
 import type { CallMode, Item, ItemOf, PermissionAnswer, Trust } from './journal.ts'
 
+/** Names of the two tools of the script mode. */
+export const LIST_FUNCTIONS = 'list_functions'
+export const RUN_SCRIPT = 'run_script'
+
 export type CallState = {
   callId: string
   tool: string
@@ -27,6 +31,17 @@ export type CallState = {
   result: 'none' | 'receipt' | 'final'
   /** Whether the outcome of a background call has arrived. */
   outcome: boolean
+  /** The call of the script that made this one. */
+  within?: string
+  /** Set on the call of a script. */
+  script?: ScriptState
+}
+
+export type ScriptState = {
+  /** The script has not started, or a result came that it has not received. */
+  due: boolean
+  /** The image of the script when it last waited, and how many results it had received by then. */
+  image?: { sha256: string; received: number }
 }
 
 export type State = {
@@ -61,6 +76,20 @@ export const emptyState: State = {
 export const isModelOutput = (item: { kind: string } | undefined) =>
   item?.kind === 'text' || item?.kind === 'reasoning' || item?.kind === 'tool_call'
 
+/** The harness's own tools of the script mode, which have no effect and ask no permission. */
+const isOwnTool = (tool: string) => tool === RUN_SCRIPT || tool === LIST_FUNCTIONS
+
+/** A call that has just been made. */
+const newCall = (
+  call: Pick<CallState, 'callId' | 'tool' | 'input' | 'mode' | 'itemId'>,
+): CallState => ({
+  ...call,
+  permission: 'unchecked',
+  running: false,
+  result: 'none',
+  outcome: false,
+})
+
 function updateCall(state: State, callId: string, change: (call: CallState) => CallState): State {
   return { ...state, calls: state.calls.map((c) => (c.callId === callId ? change(c) : c)) }
 }
@@ -91,18 +120,31 @@ function apply(state: State, item: Item): State {
         modelCalls: isModelOutput(previous) ? s.modelCalls : s.modelCalls + 1,
       }
       if (item.kind !== 'tool_call') return counted
-      const call: CallState = {
-        callId: item.callId,
-        tool: item.tool,
-        input: item.input,
-        mode: item.mode,
-        itemId: item.id,
-        permission: 'unchecked',
-        running: false,
-        result: 'none',
-        outcome: false,
+      const { callId, tool, input, mode } = item
+      const call = newCall({ callId, tool, input, mode, itemId: item.id })
+      const own = s.opened?.toolMode === 'script' && isOwnTool(tool)
+      return {
+        ...counted,
+        calls: [
+          ...counted.calls,
+          {
+            ...call,
+            ...(own ? { permission: 'allow' } : {}),
+            ...(own && tool === RUN_SCRIPT ? { script: { due: true } } : {}),
+          },
+        ],
       }
-      return { ...counted, calls: [...counted.calls, call] }
+    }
+    case 'function_call': {
+      const { callId, tool, input, within } = item
+      const call = newCall({ callId, tool, input, mode: 'awaited', itemId: item.id })
+      return { ...s, calls: [...s.calls, { ...call, within }] }
+    }
+    case 'script_paused': {
+      const received = s.calls.filter((c) => c.within === item.callId && c.result === 'final')
+      const image =
+        item.image === undefined ? {} : { image: { sha256: item.image, received: received.length } }
+      return updateCall(s, item.callId, (c) => ({ ...c, script: { due: false, ...image } }))
     }
     case 'permission':
       return updateCall(s, item.callId, (c) => ({
@@ -130,16 +172,17 @@ function apply(state: State, item: Item): State {
       return updateCall(s, item.callId, ({ asking, ...c }) =>
         asking ? { ...c, answered: { ...asking, answer: item.answer } } : { ...c },
       )
-    case 'tool_result':
-      return updateCall(
-        { ...s, needsAnswer: true, trust: item.trust ?? s.trust },
-        item.callId,
-        (c) => ({
-          ...c,
-          running: item.receipt === true && c.running,
-          result: item.receipt ? 'receipt' : 'final',
-        }),
-      )
+    case 'tool_result': {
+      const closed = updateCall({ ...s, trust: item.trust ?? s.trust }, item.callId, (c) => ({
+        ...c,
+        running: item.receipt === true && c.running,
+        result: item.receipt ? 'receipt' : 'final',
+      }))
+      const within = findCall(s, item.callId)?.within
+      if (within === undefined) return { ...closed, needsAnswer: true }
+      // The script gets this result, and the model gets that of the script.
+      return updateCall(closed, within, (c) => ({ ...c, script: { ...c.script, due: true } }))
+    }
     case 'tool_outcome':
       return updateCall(
         { ...s, needsAnswer: true, trust: item.trust ?? s.trust },
@@ -176,6 +219,20 @@ export function replay(items: readonly Item[]): State {
 
 export const findCall = (state: State, callId: string): CallState | undefined =>
   state.calls.find((c) => c.callId === callId)
+
+/** The results a script received or can receive, in order, each with the call it answers. */
+export function scriptResults(
+  state: State,
+  callId: string,
+): { index: number; item: ItemOf<'tool_result'> }[] {
+  const index = new Map(
+    state.calls.filter((c) => c.within === callId).map((c, i) => [c.callId, i] as const),
+  )
+  return state.items.flatMap((item) => {
+    const at = item.kind === 'tool_result' ? index.get(item.callId) : undefined
+    return item.kind === 'tool_result' && at !== undefined ? [{ index: at, item }] : []
+  })
+}
 
 /** The call still keeps something from the model: no result yet, or a background outcome. */
 export const isOpen = (call: CallState) =>

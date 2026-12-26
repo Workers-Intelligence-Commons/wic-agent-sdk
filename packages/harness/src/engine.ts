@@ -2,24 +2,29 @@
 // decision logic asks for through the ports, writes what it leads to, and ends with a final state.
 // Nothing outlives the call.
 
-import { Effect, Queue, Stream } from 'effect'
+import { Effect, Option, Queue, Stream } from 'effect'
 
 import {
   accept,
   type AssistantPart,
   opensConversation,
   type FinalState,
+  functionErrors,
   type Input,
   interruption,
   type Limits,
   next,
+  outputText,
   record,
+  scriptLimits,
 } from './decide.ts'
 import {
   describeFailure,
   failureRecord,
   InvalidInput,
   type ModelFailure,
+  ScriptsFailed,
+  type ScriptsFailure,
   type SendFailure,
   type ToolFailure,
   UnknownCall,
@@ -33,13 +38,26 @@ import {
   Model,
   type ModelRequest,
   Permissions,
+  type ScriptMode,
+  Scripts,
   type ToolRun,
   Tools,
 } from './ports.ts'
-import { type CallState, extend, replay, type State } from './state.ts'
+import type { ScriptStep } from './script-job.ts'
+import {
+  type CallState,
+  extend,
+  findCall,
+  LIST_FUNCTIONS,
+  replay,
+  scriptResults,
+  type State,
+} from './state.ts'
 import {
   CALL_TOOL,
+  functionList,
   reachedTool,
+  scriptFunctions,
   SEARCH_TOOL,
   searchResult,
   type ToolSpec,
@@ -65,8 +83,12 @@ export type HarnessEvent =
   | { type: 'item'; item: Item }
   | { type: 'text_delta'; text: string }
   | { type: 'reasoning_delta'; text: string }
-  /** A model or tool failure, also written into the journal where the model sees it. */
-  | { type: 'port_failure'; failure: ModelFailure | ToolFailure; callId?: string }
+  /**
+   * A model or tool failure, or one of the script mode. It is also written into the journal where
+   * the model sees it, except when the image of a script could not be kept or found, which only
+   * makes the script run again from its start.
+   */
+  | { type: 'port_failure'; failure: ModelFailure | ToolFailure | ScriptsFailure; callId?: string }
   /** Always the last event of a call to `send` that did not fail. */
   | { type: 'final'; final: FinalState }
 
@@ -100,6 +122,19 @@ const abortOf = (signal: AbortSignal): Effect.Effect<void> =>
 
 const textParts = (t: string): Part[] => [{ type: 'text', text: t }]
 
+/** Bytes of an image beyond which it is not kept: the script then runs again from its start. */
+const MAX_KEPT_IMAGE = 8 * 1024 * 1024
+
+/** Whether a script waited with an image, even if its last wait had none. */
+const hadImage = (state: State, callId: string) =>
+  state.items.some((i) => i.kind === 'script_paused' && i.callId === callId && i.image)
+
+const hexSha256 = (bytes: Uint8Array): Effect.Effect<string> =>
+  Effect.promise(async () => {
+    const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes.slice()))
+    return Array.from(digest, (b) => b.toString(16).padStart(2, '0')).join('')
+  })
+
 /** Characters that open every request of a conversation: its instructions and its tool list. */
 const prefixOf = (opened: State['opened']) =>
   (opened?.instructions ?? '').length + JSON.stringify(opened?.tools ?? []).length
@@ -120,6 +155,7 @@ export const run = (
     const model = yield* Model
     const tools = yield* Tools
     const permissions = yield* Permissions
+    const scripts = Option.getOrUndefined(yield* Effect.serviceOption(Scripts))
 
     let state = replay(yield* journal.read(conversationId))
     /** Set once the stop signal was handled: from then on the call only writes and finishes. */
@@ -163,8 +199,82 @@ export const run = (
       Effect.gen(function* () {
         if (items.length === 0) return
         yield* journal.append(conversationId, state.lastId, items)
+        const before = state
         state = extend(state, items)
-        for (const item of items) yield* emit({ type: 'item', item })
+        for (const item of items) {
+          yield* emit({ type: 'item', item })
+          if (item.kind === 'tool_result' && hadImage(before, item.callId)) {
+            yield* withImages(item.callId, (images, ref) => images.remove(ref))
+          }
+        }
+      })
+
+    /** The images of the scripts that ran during this call to `send`. */
+    const taken = new Map<string, { sha256: string; bytes: Uint8Array }>()
+
+    /** Does something with the place of the images, if there is one; a failure is only reported. */
+    const withImages = <A>(
+      callId: string,
+      work: (
+        images: NonNullable<ScriptMode['images']>,
+        ref: { conversationId: string; callId: string },
+      ) => Effect.Effect<A, ScriptsFailure>,
+    ): Effect.Effect<A | undefined> =>
+      scripts?.images === undefined
+        ? Effect.succeed(undefined)
+        : work(scripts.images, { conversationId, callId }).pipe(
+            Effect.catch((failure) =>
+              emit({ type: 'port_failure', failure, callId }).pipe(Effect.as(undefined)),
+            ),
+          )
+
+    /** Keeps the images of the scripts that wait, for the call to `send` that will go on. */
+    const keepImages = Effect.gen(function* () {
+      for (const [callId, { sha256, bytes }] of taken) {
+        const call = findCall(state, callId)
+        if (call?.result !== 'none' || call.script?.image?.sha256 !== sha256) continue
+        if (bytes.length > MAX_KEPT_IMAGE) continue
+        yield* withImages(callId, (images, ref) => images.save(ref, bytes))
+      }
+    })
+
+    /** The image the journal names for a script, or undefined when nobody holds that very one. */
+    const imageOf = (call: CallState) =>
+      Effect.gen(function* () {
+        const named = call.script?.image
+        if (!named) return undefined
+        const { sha256, received } = named
+        const recent = taken.get(call.callId)
+        if (recent?.sha256 === sha256) return { bytes: recent.bytes, received }
+        const kept = yield* withImages(call.callId, (images, ref) => images.load(ref))
+        if (kept === undefined) return undefined
+        // The engine reads a copy, so the bytes it gets are the very ones that were checked.
+        const bytes = kept.slice()
+        return (yield* hexSha256(bytes)) === sha256 ? { bytes, received } : undefined
+      })
+
+    /** Runs a script as far as it goes with the results its calls have. */
+    const runScript = (mode: ScriptMode, call: CallState, limits: Limits) =>
+      Effect.gen(function* () {
+        const { script } = call.input as { script: string }
+        const made = state.items.find((i) => i.id === call.itemId)
+        const image = yield* imageOf(call)
+        return yield* mode.engine.run({
+          script,
+          startedAt: Date.parse(made?.at ?? at),
+          seed: deterministicUuid(['wic/script-seed/1', conversationId, call.callId]),
+          calls: state.calls
+            .filter((c) => c.within === call.callId)
+            .map((c) => ({ name: c.tool, input: c.input })),
+          answers: scriptResults(state, call.callId).map(({ index, item }) => ({
+            call: index,
+            at: Date.parse(item.at),
+            ok: item.isError !== true,
+            value: outputText(item.output),
+          })),
+          ...(image ? { image } : {}),
+          limits: scriptLimits(limits),
+        })
       })
 
     /**
@@ -180,6 +290,11 @@ export const run = (
     })
 
     const openingMode = input.opening?.toolMode ?? config.toolMode ?? 'fixed'
+    if (!state.opened && openingMode === 'script' && !scripts && opensConversation(input)) {
+      return yield* Effect.fail(
+        new InvalidInput({ message: 'The script mode needs the `script` option of the harness.' }),
+      )
+    }
     const accepted = accept(
       state,
       input,
@@ -188,7 +303,7 @@ export const run = (
         freeText: input.opening?.freeText ?? config.freeText ?? 'direct',
         toolMode: openingMode,
         instructions: config.instructions ?? '',
-        // The open mode lists its tools again at each call, so it needs none when it opens.
+        // The other modes list their tools again at each call, so they need none when they open.
         tools:
           !state.opened && openingMode === 'fixed' && opensConversation(input)
             ? yield* fixedTools
@@ -273,17 +388,22 @@ export const run = (
 
     /**
      * The tool a call reaches, its declaration and the input it receives. In the fixed mode the
-     * declaration is the one written when the conversation opened; in the open mode the tools are
-     * listed again, since they can be added at any time.
+     * declaration is the one written when the conversation opened; in the other modes the tools are
+     * listed again, since they can be added at any time. The call of a script takes the way its
+     * tool has, awaited when it has both, and the script waits for its outcome either way.
      */
     const resolve = (call: CallState, toolMode: ToolMode, opened: State['opened']) =>
       Effect.gen(function* () {
         const reached = reachedTool(call, toolMode)
         const specs: readonly ToolSpec[] =
-          toolMode === 'open' ? yield* listTools() : (opened?.specs ?? [])
+          toolMode === 'fixed' ? (opened?.specs ?? []) : yield* listTools()
         const spec = specs.find((t) => t.name === reached.tool)
         const passed = spec ? withoutBackground(reached.input, spec.modes) : reached.input
-        return { tool: reached.tool, input: passed, spec, specs }
+        const mode =
+          call.within === undefined || !spec || spec.modes.includes('awaited')
+            ? call.mode
+            : 'background'
+        return { tool: reached.tool, input: passed, mode, spec, specs }
       })
 
     while (true) {
@@ -303,6 +423,7 @@ export const run = (
       }
       switch (step.type) {
         case 'finish':
+          yield* keepImages
           yield* emit({ type: 'final', final: step.final })
           return step.final
         case 'write':
@@ -313,22 +434,41 @@ export const run = (
             options.stop,
             Effect.gen(function* () {
               const target = yield* resolve(step.call, toolMode, opened)
+              if (step.call.within !== undefined) {
+                const rejected = functionErrors(step.call, target.spec)
+                if (rejected !== undefined) return { rejected }
+              }
               return yield* permissions.check({
                 conversationId,
                 callId: step.call.callId,
                 tool: target.tool,
                 input: target.input,
-                mode: step.call.mode,
+                mode: target.mode,
                 annotations: target.spec?.annotations ?? {},
                 meta: target.spec?.meta ?? {},
                 trust: state.trust,
                 at,
               })
-            }),
+            }).pipe(
+              // A script can go on without a tool that cannot be found now.
+              Effect.catchTag('ToolFailed', (failure) =>
+                step.call.within === undefined
+                  ? Effect.fail(failure)
+                  : emit({ type: 'port_failure', failure, callId: step.call.callId }).pipe(
+                      Effect.as({ rejected: `The tool failed: ${describeFailure(failure)}` }),
+                    ),
+              ),
+            ),
           )
           if (answer === STOPPED) {
             yield* stopHere([])
             continue
+          }
+          if ('rejected' in answer) {
+            const { callId } = step.call
+            const error = answer.rejected
+            yield* write(record(state, { type: 'call_rejected', callId, error, at }, limits))
+            break
           }
           yield* write(
             record(state, { type: 'permission', callId: step.call.callId, answer, at }, limits),
@@ -342,7 +482,7 @@ export const run = (
             options.stop,
             Effect.gen(function* () {
               const target = yield* resolve(call, toolMode, opened)
-              limitMs = target.spec?.backgroundLimitMs
+              if (target.mode === 'background') limitMs = target.spec?.backgroundLimitMs
               if (toolMode === 'open' && call.tool === SEARCH_TOOL.name) {
                 const query = (call.input as { query?: unknown } | null)?.query
                 return {
@@ -350,7 +490,19 @@ export const run = (
                   output: textParts(searchResult(target.specs, query)),
                 } as const
               }
-              if (toolMode === 'open' && !target.spec) {
+              if (
+                toolMode === 'script' &&
+                call.within === undefined &&
+                call.tool === LIST_FUNCTIONS
+              ) {
+                const functions = scriptFunctions(target.specs, opened?.freeText ?? 'direct')
+                const room = limits.resultChars ?? Number.POSITIVE_INFINITY
+                return {
+                  type: 'done',
+                  output: textParts(functionList(functions, call.input, room)),
+                } as const
+              }
+              if (toolMode !== 'fixed' && !target.spec) {
                 return {
                   type: 'done',
                   output: textParts(`There is no tool named ${target.tool}.`),
@@ -362,7 +514,7 @@ export const run = (
                 callId: call.callId,
                 tool: target.tool,
                 input: target.input,
-                mode: call.mode,
+                mode: target.mode,
                 at,
                 ...(call.answered ? { answered: call.answered } : {}),
               })
@@ -423,6 +575,43 @@ export const run = (
                 },
                 limits,
               ),
+            )
+          }
+          break
+        }
+        case 'run_script': {
+          const call = step.call
+          const { callId } = call
+          const ran = yield* stoppable<ScriptStep | ScriptsFailure, never, Services>(
+            options.stop,
+            (scripts
+              ? runScript(scripts, call, limits)
+              : Effect.fail(new ScriptsFailed({ message: 'this harness runs no script' }))
+            ).pipe(Effect.catch((failure) => Effect.succeed(failure))),
+          )
+          if (ran === STOPPED) {
+            yield* stopHere([])
+            continue
+          }
+          if ('_tag' in ran) {
+            yield* emit({ type: 'port_failure', failure: ran, callId })
+            const message = `The script could not run: ${describeFailure(ran)}.`
+            yield* write(record(state, { type: 'script_failed', callId, message, at }, limits))
+          } else if (ran.type === 'failed') {
+            const { message } = ran
+            yield* write(record(state, { type: 'script_failed', callId, message, at }, limits))
+          } else if (ran.type === 'done') {
+            const { value } = ran
+            yield* write(record(state, { type: 'script_done', callId, value, at }, limits))
+          } else {
+            let image: string | undefined
+            if (ran.image !== undefined) {
+              image = yield* hexSha256(ran.image)
+              taken.set(callId, { sha256: image, bytes: ran.image })
+            }
+            const { calls } = ran
+            yield* write(
+              record(state, { type: 'script_waiting', callId, calls, image, at }, limits),
             )
           }
           break

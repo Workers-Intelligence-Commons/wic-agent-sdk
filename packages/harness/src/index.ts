@@ -15,8 +15,10 @@ export type { ToolAnnotations, ToolSpec } from './tools.ts'
 export {
   BACKGROUND_ARGUMENT,
   CALL_TOOL,
+  LIST_FUNCTIONS_TOOL,
   reachedTool,
   readSearchResult,
+  RUN_SCRIPT_TOOL,
   SAY_TOOL,
   SEARCH_TOOL,
 } from './tools.ts'
@@ -32,12 +34,16 @@ export type {
   PartialToolList,
   PermissionRequest,
   PermissionsPort,
+  ScriptImageRef,
+  ScriptImagesPort,
+  ScriptMode,
   ToolRequest,
   ToolAnswered,
   ToolRun,
   ToolsPort,
 } from './ports.ts'
-export { Journal, listedTools, Model, Permissions, Tools } from './ports.ts'
+export { Journal, listedTools, Model, Permissions, Scripts, Tools } from './ports.ts'
+export type { ScriptLimits } from './script-job.ts'
 export type { HarnessConfig, HarnessEvent, SendOptions } from './engine.ts'
 export { replayConversation, send } from './engine.ts'
 export type {
@@ -49,7 +55,9 @@ export type {
   PromiseJournal,
   PromiseModel,
   PromisePermissions,
+  PromiseScriptImages,
   PromiseTools,
+  ScriptImagesAdapter,
   SendFailed,
   ToolsAdapter,
 } from './harness.ts'
@@ -59,6 +67,7 @@ export {
   journalFromPromise,
   modelFromPromise,
   permissionsFromPromise,
+  scriptImagesFromPromise,
   toolsFromPromise,
 } from './harness.ts'
 export { memoryJournal } from './memory.ts'
