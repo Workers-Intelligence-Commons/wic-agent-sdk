@@ -24,7 +24,7 @@ This repository holds the harness and its default implementations. The applicati
 
 ### One modular package
 
-The harness is one package, with one entry point per part, so that code which does not import a part does not load it. It holds the decision logic, `send` and `replay`, the permissions with a default implementation built from rules, MCP and skills. Launching a local MCP server over stdio depends on Node, so it has its own entry point. Its decision logic is pure TypeScript, while every side effect goes through a port whose adapter is written with Effect. An adapter written by someone else can still be a plain `async` function, and the harness wraps it itself, for example with `Effect.tryPromise`.
+The harness is one package, with one entry point per part, so that code which does not import a part does not load it. It holds the decision logic, `send` and `replay`, the permissions with a default implementation built from rules, MCP, skills and the engine of the script mode. Launching a local MCP server over stdio depends on Node, so it has its own entry point. Its decision logic is pure TypeScript, while every side effect goes through a port whose adapter is written with Effect. An adapter written by someone else can still be a plain `async` function, and the harness wraps it itself, for example with `Effect.tryPromise`.
 
 The harness offers two entry points that do the same thing. One is written with Effect. The other uses promises and async iterables, and returns failures as tagged values instead of throwing them, for example `{ _tag: 'ModelFailed', … }`. Tests and checks keep the two aligned.
 
@@ -39,12 +39,13 @@ An application creates the harness once, then sends it inputs.
 ```
 const harness = createHarness({
   model,         // port: streams a response, states its context size and reasoning levels
-  tools,         // a fixed list, or tools added later through search and call
+  tools,         // a fixed list, tools added later through search and call, or functions of a script
   skills,
   instructions,
   permissions,   // port: allow, deny with a reason, or pending
   limits,        // budgets: model calls, result size
   journal,       // port: the items of a conversation
+  script,        // what the script mode needs, for an application that uses it
 })
 
 harness.send(conversationId, input, { stop })  →  a stream of events, then a final state
@@ -108,11 +109,37 @@ A call that waits has a deadline. The wait limit, which the application sets, ap
 
 A tool carries annotations, such as destructive or open world, which the permissions port reads. A tool also carries free metadata, for example where it comes from (plain, MCP, delegation). The application sets that metadata, and the harness carries it without reading it.
 
-A conversation offers tools in two modes, which the application chooses when it creates the conversation. In the first mode, the application declares a fixed tool list, and that list is immutable for the life of the conversation. In the second mode, tools can be added later, by the application or by the model according to the context. The harness then presents two fixed tools, one that searches for a tool and returns its description, and one that calls a tool by name with its arguments. The tool list sent to the model stays the same in both modes, so the prompt cache holds with every provider.
+A conversation offers tools in three modes, which the application chooses when it creates the conversation. In the first mode, the application declares a fixed tool list, and that list is immutable for the life of the conversation. In the second mode, tools can be added later, by the application or by the model according to the context. The harness then presents two fixed tools, one that searches for a tool and returns its description, and one that calls a tool by name with its arguments. In the third mode, every tool is a function that a script calls, as the section Tools as functions of a script says. The tool list sent to the model stays the same in every mode, so the prompt cache holds with every provider.
 
-When the tools come from several sources, such as the application, MCP servers and skills, a source that cannot be listed is left out in the open mode, and the harness reports it as a port failure while the others are presented. In the fixed mode, the list read when the conversation opens is kept for its whole life, so a source that cannot be listed then fails the opening: nothing is written, and the next input tries again.
+When the tools come from several sources, such as the application, MCP servers and skills, a source that cannot be listed is left out in the open and script modes, and the harness reports it as a port failure while the others are presented. In the fixed mode, the list read when the conversation opens is kept for its whole life, so a source that cannot be listed then fails the opening: nothing is written, and the next input tries again.
 
 Some providers can load tools on demand natively, for example Anthropic with `defer_loading` and its tool search tool. Using that mechanism lives only in the adapter of that provider, which translates the two fixed tools into it. The harness knows at most one boolean about it.
+
+### Tools as functions of a script
+
+In the script mode, the model sees two tools and nothing else. `list_functions` lists the functions the conversation has, and `run_script` runs a JavaScript script that calls them. A script can call many functions, keep what matters of their results and return only that, so the intermediate results do not fill the model's context. The mode suits a conversation with many tools. The fixed mode is the default.
+
+The application gives the same tool definitions as in the other modes. Every tool, those of MCP servers and skills included, is a function described from its definition. In the private mode, `say` is a function too.
+
+`list_functions` returns every function in short form, narrows the list by words, and gives the whole definition of the functions it is asked for by name. What it returns is a tool result, so the list can change without changing what was already sent.
+
+Each function a script calls is a tool call of its own. The harness writes it into the journal with its own identifier and the call of the script it belongs to. Its input is checked against its tool's schema as the tool is at that moment, and it goes through the permissions port, it can wait for a decision, ask a question or get its outcome as an input, like any other call. The permissions port decides on the tool that is called. `list_functions` and `run_script` have no effect of their own, so they do not go through it. The model sees only the result of the script. When a script fails or is interrupted, that result names the calls that may have taken effect, because their effects remain. An awaited call and a background call look the same to a script, which waits for the outcome of both.
+
+A script that waits for its calls stops running. The harness then keeps nothing but the journal, which holds the script, its calls in the order it made them and their results in the order it received them. That is enough to continue the script: it runs again from its start, each call it made before gets its recorded result instead of being made again, and it goes on from there. This gives the same script state only if the script finds the same world, so its clock gives the time of the script's call and then that of each result it receives, and its random numbers are derived from the identifiers of the conversation and the call. They are therefore predictable. A script that makes another call than the recorded one stops, and the model is told.
+
+Running again from the start costs time, so an engine can also give an image of the waiting script, from which it continues directly. An application that wants this gives a place to keep images. The journal holds the hash of the image, so an image that was changed, lost or replaced by an older one is not used, and the script runs again from its start. An image made by another version of the engine is not used either. The images can therefore be lost at any time without harm.
+
+### Script engine
+
+The engine is an inner part of the script mode: the SDK does not offer it on its own, and a script runs only as a call of a conversation. It has its own entry points in the harness, one for each place it can run, so an application that does not use the script mode does not load it.
+
+A script is untrusted: a model wrote it, perhaps under the influence of what it read. The engine gives it the JavaScript language and the functions, and nothing else: no network, no files, no modules, no timers and no access to the program that runs it. Everything that goes in and comes out is JSON.
+
+The engine limits the time a script computes, its memory, the number of its calls, the size of their inputs and results, and the size of what it returns. Passing a limit ends the script with a reason that the model can act on, and an error says at which line of the script it happened when the engine knows it.
+
+The engine is QuickJS compiled to WebAssembly. It runs on every platform the SDK runs on, and its state is one block of memory, which is what makes an image possible.
+
+The engine runs in the application's own isolate, which is the only way on Cloudflare Workers and in a browser, or in a process of its own, for one run, without the application's environment. That process is killed when the time is over. If the application itself dies, the process still ends by itself shortly after its limit. In an isolate, the limit on time is only approximate. The engine looks at it after a fixed number of steps, and some steps of JavaScript, such as a search in a very long text, last from milliseconds to minutes. A script made of such steps can therefore compute for far longer than its limit. Only the process ends it on time. In an isolate, the platform's own limit on processor time ends it, together with the work it interrupts.
 
 ### Free text and `say`
 
@@ -166,7 +193,7 @@ The adapter holds only the ways of reaching a provider that a provider's terms o
 
 ### Permissions
 
-Every tool call goes through the permissions port before it runs. The port answers allow, deny with a reason, or pending. A denial goes back to the model as the result of the call, with its reason. A pending permission follows the way of its call. An awaited call waits for the decision. A background call returns a receipt that says the call waits for permission, and the decision arrives later as an input. The harness does not know who decides: the person, a rule, or the parent agent. It records where the decision came from.
+Every tool call goes through the permissions port before it runs, except those of the harness's own `say`, `list_functions` and `run_script`. The port answers allow, deny with a reason, or pending. A denial goes back to the model as the result of the call, with its reason. A pending permission follows the way of its call. An awaited call waits for the decision. A background call returns a receipt that says the call waits for permission, and the decision arrives later as an input. The harness does not know who decides: the person, a rule, or the parent agent. It records where the decision came from.
 
 The port decides from the call and its context: the tool, its annotations, its metadata, its input, the conversation that calls it and the trust of what triggered the turn. The trust of a turn is that of the input that started it: a message from the person counts as the owner's, context and a message from another agent bring their own, and the outcome of a call brings the trust of whoever produced it when it names one. The decision logic knows no rule. The harness's `./permissions` entry point provides a default implementation built from rules, and an application can replace it.
 
@@ -211,7 +238,7 @@ The SDK is published under the Apache-2.0 license.
 | `lineage`                   | The supervision tree: tools to create, stop, message and ask a conversation, its permission rules and its budget.                |
 | `acp`                       | Exposes any source of sessions, a harness in the same process or a remote hub's client, as an ACP agent that an editor launches. |
 
-The SDK ships no tool that acts on a machine, such as files or a terminal. A harness built with the SDK acts on the world only through the tools the application gives it.
+The SDK ships no tool that acts on a machine, such as files or a terminal. The process in which the engine of the script mode can run only isolates it, and gives a script no way to act. A harness built with the SDK acts on the world only through the tools the application gives it.
 
 ### ACP
 
