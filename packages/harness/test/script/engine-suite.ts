@@ -7,8 +7,8 @@ export type RunJob = (job: ScriptJob) => Promise<ScriptStep>
 export type EngineCase = {
   name: string
   run: (engine: RunJob) => Promise<void>
-  /** Only a process can end this one: in an isolate it would hold the isolate for minutes. */
-  needsProcess?: true
+  /** What it takes to end this one in time; without it, the case would hold the engine for long. */
+  needs?: 'clock' | 'process'
 }
 
 const START = Date.parse('2026-01-01T00:00:00.000Z')
@@ -88,6 +88,62 @@ const stops = (name: string, script: string, more: Partial<ScriptJob> = {}): Eng
   run: async (engine) => {
     const step = await engine(job(script, more))
     if (step.type !== 'failed') throw new Error(`not stopped: ${JSON.stringify(shown(step))}`)
+  },
+})
+
+/** Scripts made of steps that are each long, or that never end. */
+const LONG_STEPS: Record<string, string> = {
+  'reading and writing small JSON': 'for (;;) JSON.parse(JSON.stringify({ a: 1, b: [1, 2] }))',
+  'reading large JSON': 'const s = JSON.stringify(Array(4e4).fill(1)); for (;;) JSON.parse(s)',
+  'a long search': 'return "a".repeat(1e5).includes("a".repeat(5e4) + "b")',
+  'searches from the end': 'const s = "a".repeat(1e6); for (;;) s.lastIndexOf("b")',
+  'searches from the start':
+    'const s = "a".repeat(3e6); let i = 0; for (;;) s.includes("b" + (i++ % 7))',
+  'changes of case': 'const s = "a".repeat(1e6); for (;;) s.toUpperCase()',
+  'changes of form': 'const s = "é".repeat(3e5); for (;;) s.normalize("NFD")',
+  'sorts without a function':
+    'const a = Array.from({ length: 5e4 }, () => Math.random()); for (;;) a.toSorted()',
+  'a sort of one long text many times':
+    'const s = "a".repeat(1e6); return Array.from({ length: 1e5 }, (_, i) => i % 2 ? s : s + "").sort().length',
+  'a search for a long text in an array':
+    'const s = "a".repeat(1e6), t = s + ""; return Array(1e5).fill(s + "b").includes(t + "c")',
+  'searches in an array': 'const a = Array(2e5).fill(0); for (;;) a.includes(1)',
+  'an object that says it is very long': 'return [].reverse.call({ length: 2 ** 53 - 1 })',
+  'a proxy that lies about its length':
+    'return new Proxy([], { get: (t, k) => (k === "length" ? 2 ** 53 - 1 : t[k]) }).indexOf(1)',
+  'an array with nothing in it': 'const a = []; a.length = 2 ** 32 - 1; a.forEach(() => {})',
+  'a set filled from such an array':
+    'const a = []; a.length = 2 ** 32 - 1; return new Set(a[Symbol.iterator]()).size',
+  'arrays that hold each other': `let a = []
+    for (let i = 0; i < 6; i++) a = Array(1000).fill(a)
+    return a.flat(Infinity).length`,
+  'the writing of an array reached by many ways': `let a = []
+    for (let i = 0; i < 3; i++) a = Array(1000).fill(a)
+    return JSON.stringify(a).length`,
+  'bytes read from long texts':
+    'const s = "1".repeat(1e6); return new Uint8Array(Array.from({ length: 1e5 }, () => s)).length',
+  'a pattern of a long text': 'return "a".repeat(1e6).search("a".repeat(5e5) + "b")',
+  'numbers read from a long text': 'const s = "1".repeat(1e6); for (;;) Number(s)',
+}
+/** The same with operators alone, which only a clock ends in time. */
+const LONG_OPERATORS: Record<string, string> = {
+  'comparisons of long texts':
+    'const s = "a".repeat(1e6), a = s + "b", b = s + "c"; for (;;) a < b',
+  'copies of an array': 'const a = Array(1e5).fill(0); for (;;) [...a]',
+  'copies of an object':
+    'const o = Object.fromEntries(Array.from({ length: 3e4 }, (_, i) => ["k" + i, i])); for (;;) ({ ...o })',
+}
+/** Far above the limit of these scripts, for a busy computer, and far below what they took. */
+const SOON_MS = 5_000
+
+const endsSoon = (name: string, script: string): EngineCase => ({
+  name: `ends in time ${name}`,
+  run: async (engine) => {
+    const start = performance.now()
+    const step = await engine(job(script, limits({ computeMs: 200 })))
+    const took = performance.now() - start
+    if (step.type !== 'failed') throw new Error(`not stopped: ${JSON.stringify(shown(step))}`)
+    if (took > SOON_MS) throw new Error(`it held the engine for ${Math.round(took)} ms`)
   },
 })
 
@@ -197,10 +253,17 @@ export const engineCases: readonly EngineCase[] = [
         'not_data',
         /"mail" is a promise/u,
       )
-      await fails(engine, job('return 10n'), 'not_data', /./u)
+      await fails(engine, job('return Symbol()'), 'not_data', /./u)
       await fails(engine, job('const a = {}; a.a = a; return a'), 'not_data', /./u)
       await fails(engine, job('return () => 1'), 'not_data', /function is not JSON/u)
-      await fails(engine, job('await functions.f({ a: 1n })'), 'error', /./u)
+      await fails(
+        engine,
+        job(
+          'await functions.f(Object.create({ get a() {} }, { b: { enumerable: true, get() { throw 1 } } }))',
+        ),
+        'error',
+        /./u,
+      )
       await fails(engine, job('await functions.f(1, 2)'), 'error', /takes one object/u)
     },
   },
@@ -278,7 +341,7 @@ export const engineCases: readonly EngineCase[] = [
     run: async (engine) => {
       const script = `
         const found = []
-        const root = [].filter.constructor('return this')()
+        const root = (() => globalThis)()
         for (const name of ['process', 'Bun', 'Deno', 'require', 'module', 'fetch', 'WebSocket',
           'XMLHttpRequest', 'setTimeout', 'setInterval', 'WebAssembly', 'navigator', 'caches',
           'crypto', 'performance', 'WeakRef', 'FinalizationRegistry', 'std', 'os', 'print', 'ask',
@@ -291,28 +354,37 @@ export const engineCases: readonly EngineCase[] = [
     },
   },
   {
-    name: 'a script that takes the prelude apart reaches nothing more, and passes no limit',
+    name: 'an error does not give a script the functions that run around it',
     run: async (engine) => {
-      // The stack of an error made while the prelude calls the host gives its functions.
-      const steal = `
-        const stolen = []
-        Error.prepareStackTrace = (error, sites) => {
-          for (const site of sites) { const f = site.getFunction?.(); if (f) stolen.push(f) }
-          return ''
+      const take = `
+        const taken = []
+        const prepare = (error, sites) => { taken.push(...sites); return '' }
+        try { Error.prepareStackTrace = prepare } catch {}
+        try { Object.defineProperty(Error, 'prepareStackTrace', { value: prepare }) } catch {}
+        await functions.f({ toJSON() { new Error('x').stack; return {} } })
+        return taken.length`
+      const calls = [{ name: 'f', input: {} }]
+      const answers = [{ call: 0, at: START, ok: true, value: '' }]
+      equal(await value(engine, take, { calls, answers }), 0)
+    },
+  },
+  {
+    name: 'a script makes no code from text and no big number',
+    run: async (engine) => {
+      const make = `
+        const made = []
+        for (const f of [() => {}, function* () {}, async () => {}, async function* () {}]) {
+          const { constructor } = Object.getPrototypeOf(f)
+          try { constructor('return 1'); made.push('called') } catch {}
+          try { new constructor('return 1'); made.push('new') } catch {}
         }
-        const input = { toJSON() { try { null.x } catch (e) { e.stack } return {} } }
-        functions.f(input)
-        const values = stolen.flatMap((f) => { try { return [f, f.caller, f.arguments] } catch { return [f] } })
-        for (const f of values) {
-          for (const args of [[], [1], ['f'], ['f', '{'], ['done', '{', ''], [{}, {}], ['f', '1', 2]]) {
-            try { f(...args) } catch {}
-          }
-        }
-        return 'ended'`
-      const step = await engine(job(steal, limits({ calls: 5 })))
-      if (step.type === 'waiting') {
-        equal(step.calls.every((c) => typeof c.name === 'string') && step.calls.length <= 5, true)
+        const names = ['eval', 'BigInt', 'BigInt64Array', 'BigUint64Array']
+        return [made, names.filter((name) => name in globalThis), (() => {}) instanceof Function]`
+      equal(await value(engine, make), [[], [], true])
+      for (const big of ['return typeof 5n', 'f(...0x5n)', 'return `${1_0n}`']) {
+        await fails(engine, job(big), 'error', /no big numbers/u)
       }
+      equal(await value(engine, 'const n5n = 5, a = 10; return "n" + n5n + a'), 'n510')
     },
   },
   {
@@ -338,10 +410,10 @@ export const engineCases: readonly EngineCase[] = [
     },
   },
   {
-    name: 'stops an endless loop on time, and says near which line when it makes calls',
+    name: 'stops an endless loop on time, and says near which line when a function of it runs',
     run: async (engine) => {
       await fails(engine, job('let i = 0\nwhile (true) i++'), 'time', /400 ms/u)
-      const calls = 'let i = 0\nwhile (true) i = Math.abs(i)'
+      const calls = 'let i = 0\nconst spin = () => { while (true) i++ }\nspin()'
       await fails(engine, job(calls), 'time', /400 ms.*\(near line 2/u)
     },
   },
@@ -381,7 +453,7 @@ export const engineCases: readonly EngineCase[] = [
       const fill = 'const a = []\nwhile (true) a.push(new Uint8Array(1e6))'
       await fails(engine, job(fill, small), 'memory', /16 MB.*\(line 2/u)
       await fails(engine, job(`try { ${fill} } catch { return 1 }`, small), 'memory', /./u)
-      await fails(engine, job('new Array(1e9).fill(0)', small), 'memory', /./u)
+      await fails(engine, job('new Array(1e9).fill(0)', small), 'time', /would compute/u)
     },
   },
   {
@@ -452,15 +524,73 @@ export const engineCases: readonly EngineCase[] = [
       await fails(engine, job(outside), 'error', /boo/u)
     },
   },
+  ...Object.entries(LONG_STEPS).map(([name, script]) => endsSoon(name, script)),
+  ...Object.entries(LONG_OPERATORS).map(([name, script]) => ({
+    ...endsSoon(name, script),
+    needs: 'clock' as const,
+  })),
   {
-    ...stops(
-      'a single step that lasts for minutes',
-      'const s = "a".repeat(1e6); return s.includes("a".repeat(5e5) + "b")',
-    ),
-    needsProcess: true,
+    name: 'does ordinary work on much data in time, with the results JavaScript gives',
+    run: async (engine) => {
+      const work = `
+        const rows = Array.from({ length: 5000 }, (_, i) => ({ id: i, name: 'person ' + (i % 97) }))
+        const read = JSON.parse(JSON.stringify(rows))
+        const groups = Object.groupBy(read, (r) => r.name)
+        const text = 'one two three '.repeat(5000)
+        class Pile extends Array {}
+        return [
+          Object.keys(groups).length,
+          read.filter((r) => r.name.includes('96')).length,
+          [10, 9, 1].sort(), ['b', undefined, 'a'].toSorted(), [3, 1, 2].sort((x, y) => y - x),
+          text.split(' ').length, text.replaceAll('two', '2').length, text.indexOf('zzz'),
+          'a-b'.replace('-', (m, at) => at), 'x'.padStart(3, 'ab'), 'aXbX'.split('X', 1),
+          [1, [2, [3, [4]]]].flat(2), [1, 2].flatMap((x) => [x, [x]]), [1].concat(2, [3], [[4]]),
+          [..."é€"].length, [...new Set([1, 1, 2])], [...new Map([['a', 1]])],
+          new Set([1, 2]).union(new Set([3])).size, Object.fromEntries([['k', 1]]),
+          [1] instanceof Array, new Pile(1, 2) instanceof Pile, /a/ instanceof RegExp,
+          Array.prototype.map.call('ab', (c) => c + c), Array.from({ length: 2 }, (_, i) => i),
+          new Uint8Array([1, 2, 3]).slice(1).join(), Number('12'), String(null), new Date(0).getTime(),
+          Array.prototype.indexOf.call({ length: 2, 1: 'x' }, 'x'), [NaN].includes(NaN),
+        ]`
+      equal(await value(engine, work, limits({ computeMs: 2_000 })), [
+        97,
+        51,
+        [1, 10, 9],
+        ['a', 'b', null],
+        [3, 2, 1],
+        15_001,
+        60_000,
+        -1,
+        'a1b',
+        'abx',
+        ['a'],
+        [1, 2, 3, [4]],
+        [1, [1], 2, [2]],
+        [1, 2, 3, [4]],
+        2,
+        [1, 2],
+        [['a', 1]],
+        3,
+        { k: 1 },
+        true,
+        true,
+        true,
+        ['aa', 'bb'],
+        [0, 1],
+        '2,3',
+        12,
+        'null',
+        0,
+        1,
+        true,
+      ])
+    },
   },
   {
-    ...stops('a conversion of a giant number', 'let x = 3n ** 600000n; while (true) x.toString()'),
-    needsProcess: true,
+    ...endsSoon(
+      'one step after the other, with nothing between them',
+      `const s = "a".repeat(3e6), a = s + "b", b = s + "c"\n${'a < b;'.repeat(2e4)}`,
+    ),
+    needs: 'process',
   },
 ]

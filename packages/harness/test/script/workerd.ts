@@ -88,7 +88,7 @@ async function check(name: string, run: () => Promise<void>) {
   }
 }
 
-for (const c of engineCases) if (!c.needsProcess) await check(c.name, () => c.run(inWorker))
+for (const c of engineCases) if (!c.needs) await check(c.name, () => c.run(inWorker))
 await check(
   'an image made in a Worker goes on in this process, and the other way round',
   async () => {

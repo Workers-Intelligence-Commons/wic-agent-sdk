@@ -15,31 +15,31 @@ import { engineCases, job } from './engine-suite.ts'
 const at = (path: string) => fileURLToPath(new URL(path, import.meta.url))
 const wasm = await readFile(fileURLToPath(import.meta.resolve('quickjs-wasi/quickjs.wasm')))
 
-const engines: Record<string, { mode: ScriptMode; process: boolean }> = {
+const engines: Record<string, { mode: ScriptMode; holds: string[] }> = {
   'in this isolate': {
     mode: isolateScripts({ wasm: await WebAssembly.compile(wasm), now: () => performance.now() }),
-    process: false,
+    holds: ['clock'],
   },
   // As in a Worker, whose clock stands still while it computes.
   'in this isolate, without a clock': {
     mode: isolateScripts({ wasm: await WebAssembly.compile(wasm) }),
-    process: false,
+    holds: [],
   },
-  'in a process of Bun': { mode: processScripts(), process: true },
+  'in a process of Bun': { mode: processScripts(), holds: ['clock', 'process'] },
   'in a process of Node': {
     mode: processScripts({
       child: { command: 'node', args: [at('../../src/script/child/node.ts')] },
     }),
-    process: true,
+    holds: ['clock', 'process'],
   },
 }
 
 const runIn = (mode: ScriptMode) => (of: ScriptJob) => Effect.runPromise(mode.engine.run(of))
 
-for (const [name, { mode, process: isProcess }] of Object.entries(engines)) {
+for (const [name, { mode, holds }] of Object.entries(engines)) {
   describe(`the script engine ${name}`, () => {
     for (const c of engineCases) {
-      if (c.needsProcess && !isProcess) continue
+      if (c.needs && !holds.includes(c.needs)) continue
       test(c.name, () => c.run(runIn(mode)), 30_000)
     }
   })
@@ -65,7 +65,7 @@ test('the process ends by itself when the application is killed', async () => {
     import { Effect } from 'effect'
     import { processScripts } from '${at('../../src/script/node.ts')}'
     import { job } from '${at('./engine-suite.ts')}'
-    const script = 'return "a".repeat(7e6).includes("a".repeat(3e6) + "b")'
+    const script = 'const s = "a".repeat(3e6), a = s + "b", b = s + "c";' + 'a < b;'.repeat(5e4)
     void Effect.runPromise(processScripts().engine.run(job(script)))`
   // The application leads a group of its own, which its child stays in.
   const app = Bun.spawn(['setsid', process.execPath, '-e', code], {

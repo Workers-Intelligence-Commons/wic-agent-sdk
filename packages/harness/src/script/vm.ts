@@ -6,6 +6,7 @@ import { EvalFlags, Intrinsics, JSException, type JSValueHandle, QuickJS } from 
 
 import { canonicalJson, sha256 } from '../ids.ts'
 import type { ScriptAnswer, ScriptEnd, ScriptJob, ScriptStep } from '../script-job.ts'
+import { METER, METER_FILE } from './meter.ts'
 import { PRELUDE, PRELUDE_FILE, SCRIPT_FILE } from './prelude.ts'
 
 /** The version of `quickjs-wasi`: an image is a copy of the memory of that very build. */
@@ -13,9 +14,9 @@ export const ENGINE_VERSION = '3.11.0'
 
 /** Names what an image depends on besides its script; an image made under another name is not used. */
 const engineName = () => {
-  const bytes = sha256(new TextEncoder().encode(PRELUDE))
+  const bytes = sha256(new TextEncoder().encode(PRELUDE + METER))
   const prelude = Array.from(bytes.slice(0, 8), (b) => b.toString(16).padStart(2, '0')).join('')
-  return `quickjs-wasi/${ENGINE_VERSION}/image-2/${prelude}`
+  return `quickjs-wasi/${ENGINE_VERSION}/image-3/${prelude}`
 }
 
 /**
@@ -25,13 +26,32 @@ const engineName = () => {
 const INTRINSICS = (Intrinsics.ALL & ~Intrinsics.WEAK_REF & ~Intrinsics.PERFORMANCE) >>> 0
 
 /**
- * The engine asks whether to go on after a fixed amount of work, a tick. In a tight loop there are
- * about 50 in a millisecond, so this limit comes after that of the clock where a clock runs. A
- * Worker's clock stands still while it computes, and this limit is the only one there.
+ * The engine asks whether to go on once it has taken a number of steps, such as a turn of a loop or
+ * a call, that it keeps in its own memory and that `quickjs-wasi` does not let anyone choose. This
+ * is where that number is, counted from the start of its context, and its first value. It holds for
+ * the pinned version alone, so a new engine is checked before it runs a script.
  */
-const TICKS_PER_MS = 50
-/** Small jobs, such as the end of an `await`, that count for one tick. */
-const JOBS_PER_TICK = 64
+const STEPS_LEFT_AT = 292
+const FIRST_STEPS = 10_000
+/** With a clock, a few steps between two looks at it. Without one, only the count matters. */
+const STEPS_WITH_CLOCK = 32
+const STEPS_WITHOUT_CLOCK = 1_000
+
+/**
+ * What a step and a small job, such as the end of an `await`, cost where no clock runs, as in a
+ * Worker, whose clock stands still while it computes. Most steps are shorter, so the limit comes
+ * early for a plain loop rather than late for a loop that calls functions.
+ */
+const NS_PER_STEP = 40
+const NS_PER_JOB = 2_000
+/** How much later than the clock the count ends a script, in case the clock does not run. */
+const COUNT_AFTER_CLOCK = 10
+
+/**
+ * A big number written in the source, or what looks like one inside a text. Operators on big numbers
+ * can last for seconds, and without this and what the meter removes, a script cannot make any.
+ */
+const BIG_NUMBER = /(?<![\w$])(?:0[xob][\da-f_]+|\d[\d_]*)n(?![\w$])/iu
 
 const MAX_NAME = 256
 /** Whoever stores or reads the data later walks it by recursion, on a stack the harness does not know. */
@@ -64,9 +84,9 @@ function placeOf(stack: string | undefined, script: string): string {
 
 type Header = {
   engine: string
-  /** Time and ticks the script had used. */
+  /** What the script had used, by the clock and by the count of its steps. */
   usedMs: number
-  usedTicks: number
+  countedNs: number
   /** Characters of the inputs of its calls. */
   sent: number
   /** Where the engine's memory holds the functions of the prelude. */
@@ -134,7 +154,7 @@ const parsed = (json: string): { value: unknown } | undefined => {
 /** One engine, from its creation to its end. */
 class Run {
   readonly #job: ScriptJob
-  readonly #now: () => number
+  readonly #now: (() => number) | undefined
   /** When the current stretch of the script started; the engine's own start is not its time. */
   #runningSince: number | undefined
   #vm!: QuickJS
@@ -142,9 +162,10 @@ class Run {
   #describe!: JSValueHandle
   #clock: number
   #usedMs = 0
-  #ticks = 0
-  #jobs = 0
+  #countedNs = 0
   #late = false
+  /** The script is late because of a step that was not made. */
+  #refused = false
   /** Calls the script has made since its start, and the characters of their inputs. */
   #made = 0
   #sent = 0
@@ -157,7 +178,7 @@ class Run {
 
   constructor(job: ScriptJob, now: (() => number) | undefined) {
     this.#job = job
-    this.#now = now ?? (() => 0)
+    this.#now = now
     this.#clock = job.startedAt
   }
 
@@ -166,8 +187,12 @@ class Run {
       wasm,
       memoryLimit: this.#job.limits.memoryBytes,
       interruptHandler: () => {
-        this.#ticks++
-        return this.#failure !== undefined || this.#isLate()
+        const steps = this.#now ? STEPS_WITH_CLOCK : STEPS_WITHOUT_CLOCK
+        this.#countedNs += steps * NS_PER_STEP
+        const stops = this.#failure !== undefined || this.#isLate()
+        // Nothing of the script goes on after this, and reading where it was takes a few steps too.
+        this.#setSteps(stops ? STEPS_WITHOUT_CLOCK : steps)
+        return stops
       },
       onUnhandledRejection: (promise: JSValueHandle, reason: JSValueHandle, handled: boolean) => {
         const { identity } = promise
@@ -193,21 +218,48 @@ class Run {
     }
   }
 
+  #stepsLeft(): Int32Array {
+    const { exports } = this.#vm as unknown as {
+      exports: { memory: WebAssembly.Memory; qjs_get_context_ptr: () => number }
+    }
+    return new Int32Array(exports.memory.buffer, exports.qjs_get_context_ptr() + STEPS_LEFT_AT, 1)
+  }
+
+  /** Says after how many steps the engine asks again whether to go on. */
+  #setSteps(steps: number) {
+    this.#stepsLeft()[0] = steps
+  }
+
   #spentMs() {
     const since = this.#runningSince
-    return this.#usedMs + (since === undefined ? 0 : this.#now() - since)
+    return this.#usedMs + (since === undefined || !this.#now ? 0 : this.#now() - since)
   }
 
   #isLate(): boolean {
     const { computeMs } = this.#job.limits
-    const ticks = this.#ticks + this.#jobs / JOBS_PER_TICK
-    this.#late ||= this.#spentMs() > computeMs || ticks > computeMs * TICKS_PER_MS
+    const most = computeMs * 1e6 * (this.#now ? COUNT_AFTER_CLOCK : 1)
+    this.#late ||= this.#spentMs() > computeMs || this.#countedNs > most
     return this.#late
   }
 
-  /** Ends the script; the first reason stays. The engine stops at its next tick. */
+  /** Takes the cost of a long step before it is made, and ends the script when it is too much. */
+  #charge = (cost?: JSValueHandle): JSValueHandle => {
+    const ns = cost?.isNumber ? cost.toNumber() : 0
+    if (ns > 0) this.#countedNs += ns
+    const left = this.#job.limits.computeMs - this.#spentMs()
+    this.#refused ||= !this.#late && ns / 1e6 > left
+    this.#late ||= this.#now !== undefined && this.#refused
+    if (this.#failure || this.#isLate()) {
+      this.#setSteps(1)
+      throw new Error('The script has no time left.')
+    }
+    return this.#vm.undefined
+  }
+
+  /** Ends the script; the first reason stays. The engine stops at its next step. */
   #fail(reason: ScriptEnd, message: string) {
     this.#failure ??= failed(reason, message)
+    this.#setSteps(1)
   }
 
   /** What the prelude calls. The script can reach these too, so nothing they get is trusted. */
@@ -294,7 +346,7 @@ class Run {
   }
 
   #timed<A>(work: () => A): A {
-    this.#runningSince = this.#now()
+    this.#runningSince = this.#now?.()
     try {
       return work()
     } finally {
@@ -310,7 +362,7 @@ class Run {
       this.#timed(() => {
         work()
         while (this.#vm.hasPendingJob()) {
-          this.#jobs++
+          this.#countedNs += NS_PER_JOB
           if (this.#failure || this.#isLate()) break
           this.#vm.executePendingJob()
         }
@@ -329,8 +381,8 @@ class Run {
     if (this.#late) {
       this.#fail(
         'time',
-        // The engine knows the last call it made in the function that runs, not the very line.
-        `The script computed for more than ${limits.computeMs} ms and was stopped${place.replace('(', '(near ')}. Do less work in it, or split it.`,
+        // The engine knows the last call of the function that runs, or only where that function starts.
+        `The script ${this.#refused ? 'asked for a step that would compute' : 'computed'} for more than ${limits.computeMs} ms and was stopped${place.replace('(', '(near ')}. Do less work in it, or split it.`,
       )
     } else if (error instanceof RangeError) {
       // The host ran out of stack before the engine did, on data nested very deep.
@@ -384,6 +436,22 @@ class Run {
     this.#deliver = prelude.getProp('deliver')
     this.#describe = prelude.getProp('describe')
     const start = prelude.getProp('start')
+    // The count starts with the first code that runs.
+    const steps = this.#stepsLeft()[0] ?? 0
+    if (steps < 1 || steps > FIRST_STEPS) {
+      throw new Error('this version of the script engine does not keep its count of steps here')
+    }
+    vm.callFunction(
+      vm.evalCode(METER, METER_FILE),
+      vm.undefined,
+      vm.newFunction('charge', this.#charge),
+    ).dispose()
+    if (BIG_NUMBER.test(this.#job.script)) {
+      return this.#fail(
+        'error',
+        'A script has no big numbers, such as 5n. Write plain numbers, and cut such a word in two inside a text.',
+      )
+    }
     let body: JSValueHandle
     try {
       const code = `(async (functions) => {\n${this.#job.script}\n})`
@@ -411,6 +479,7 @@ class Run {
       const vm = await QuickJS.restore(QuickJS.deserializeSnapshot(memory), this.#options(wasm))
       vm.registerHostCallback('ask', this.#ask)
       vm.registerHostCallback('end', this.#ended)
+      vm.registerHostCallback('charge', this.#charge)
       this.#deliver = vm.importHandle(header.deliver)
       this.#describe = vm.importHandle(header.describe)
       this.#vm = vm
@@ -418,7 +487,7 @@ class Run {
       return false
     }
     this.#usedMs = header.usedMs
-    this.#ticks = header.usedTicks
+    this.#countedNs = header.countedNs
     this.#sent = header.sent
     for (const [identity, message] of header.unhandled) this.#unhandled.set(identity, message)
     this.#returned = header.returned && { value: header.returned.value }
@@ -454,7 +523,7 @@ class Run {
     const header: Header = {
       engine: engineName(),
       usedMs: this.#usedMs,
-      usedTicks: this.#ticks + Math.ceil(this.#jobs / JOBS_PER_TICK),
+      countedNs: this.#countedNs,
       sent: this.#sent,
       deliver: vm.exportHandle(this.#deliver),
       describe: vm.exportHandle(this.#describe),

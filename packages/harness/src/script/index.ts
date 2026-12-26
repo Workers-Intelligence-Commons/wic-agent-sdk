@@ -21,10 +21,10 @@ export type IsolateScriptOptions = ScriptOptions & {
   /** The file `quickjs.wasm` of the package `quickjs-wasi`, compiled. */
   wasm: WebAssembly.Module
   /**
-   * A clock in milliseconds, such as `Date.now`, to stop a script on time. Without it, the amount of
-   * work alone is limited. Both are looked at after a fixed number of steps, so a script whose steps
-   * are long, such as searches in a long text, can compute for many times its limit, or for minutes
-   * in a single step. Only a process ends it on time.
+   * A clock in milliseconds that runs while a program computes, such as `Date.now` in a browser. It
+   * stops a script on time, except in operators written one after the other on large data. Without
+   * it, the engine counts the work of the script, and does not see that of any operator on large
+   * data: only the platform or a process then ends it.
    */
   now?: () => number
 }
