@@ -40,8 +40,8 @@ export type CallState = {
 export type ScriptState = {
   /** The script has not started, or a result came that it has not received. */
   due: boolean
-  /** A run of the script began and has not ended. */
-  running?: true
+  /** The time of the input whose run of the script began and has not ended. */
+  running?: string
   /** The image of the script when it last waited, and how many results it had received by then. */
   image?: { sha256: string; received: number }
 }
@@ -144,7 +144,7 @@ function apply(state: State, item: Item): State {
     }
     case 'script_started':
       return updateCall(s, item.callId, (c) =>
-        c.script ? { ...c, script: { ...c.script, running: true } } : c,
+        c.script ? { ...c, script: { ...c.script, running: item.at } } : c,
       )
     case 'script_paused': {
       const received = s.calls.filter((c) => c.within === item.callId && c.result === 'final')

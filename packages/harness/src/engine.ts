@@ -320,6 +320,8 @@ export const run = (
       )
     }
     yield* write(accepted.items)
+    // Such an input is no reason to end a script that may still compute for another call to `send`.
+    const isIdle = accepted.items.length === 0 && input.type !== 'resume'
 
     /**
      * Streams one response, passing its deltas on when `deltas`; a failure is reported, then
@@ -415,7 +417,7 @@ export const run = (
       const instructions = opened?.instructions ?? ''
       const toolMode = opened?.toolMode ?? 'fixed'
       const limits = limitsOf(opened)
-      const step = next(state, at, limits, roomOf(opened))
+      const step = next(state, at, limits, roomOf(opened), isIdle)
       const before = state.lastId
       // An interruption leaves no call to check or run and no answer to ask for.
       if (stopping && step.type !== 'write' && step.type !== 'finish') {

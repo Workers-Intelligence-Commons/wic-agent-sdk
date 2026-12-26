@@ -356,6 +356,13 @@ function callsMade(state: State, script: CallState): string {
   return `Before that, it had called: ${list.join('; ')}.`
 }
 
+/**
+ * How long after the input that led to it a run may still go on, when only an input that brings
+ * nothing asks, besides the time a script may compute. The run starts after the model has answered,
+ * so this leaves room for a long answer.
+ */
+const RUN_ENDS_MS = 2 * 60_000
+
 /** What the model is told of a script whose run has a start and no end. */
 const CUT_SHORT =
   'The script was cut short while it was computing, either because it computed for too long or because something else stopped it, such as another input. It was not run again. If you write it again, do less in one script.'
@@ -810,14 +817,30 @@ function waitFor(state: State, limits: Limits): FinalState {
 /**
  * The next thing to do in a conversation. The caller does it, appends the items it leads to, and
  * asks again, until a `finish`. `room` is how many characters of view the model's context holds;
- * a turn that exceeds it with nothing left to summarize ends with `context_exceeded`.
+ * a turn that exceeds it with nothing left to summarize ends with `context_exceeded`. `isIdle` says
+ * that the input wrote nothing, for example because it was delivered before.
  */
-export function next(state: State, at: string, limits: Limits = {}, room?: number): Next {
+export function next(
+  state: State,
+  at: string,
+  limits: Limits = {},
+  room?: number,
+  isIdle = false,
+): Next {
   const opened = state.opened
   if (!opened) return { type: 'finish', final: { type: 'done' } }
   const w = writer(state, opened.conversationId, at)
 
   const now = Date.parse(at)
+  const cutShort = state.calls.find((c) => c.result === 'none' && c.script?.running)
+  if (isIdle && cutShort?.script?.running) {
+    // Whether that run still goes on cannot be known, so it is left the time to end.
+    const end = Date.parse(cutShort.script.running) + RUN_ENDS_MS + scriptLimits(limits).computeMs
+    if (now < end) {
+      const final = { type: 'deadline', at: new Date(end).toISOString() } as const
+      return { type: 'finish', final: { ...final, callIds: [cutShort.callId] } }
+    }
+  }
   for (const call of openCalls(state)) {
     const end = deadlineOf(call, limits)
     if (end === undefined || end > now) continue
@@ -839,7 +862,6 @@ export function next(state: State, at: string, limits: Limits = {}, room?: numbe
   }
 
   // The run that this call to `send` begins ends before the next step, so this one is of another.
-  const cutShort = state.calls.find((c) => c.result === 'none' && c.script?.running)
   if (cutShort) {
     failScript(w, state, cutShort, CUT_SHORT, limits)
     return { type: 'write', items: w.items }

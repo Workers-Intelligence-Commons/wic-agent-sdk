@@ -34,6 +34,7 @@ import {
 } from '@workers-intelligence-commons/harness'
 import { rulesPermissions } from '@workers-intelligence-commons/harness/permissions'
 import { isolateScripts } from '@workers-intelligence-commons/harness/script'
+import { inputErrors } from '../../src/validate.ts'
 import { processScripts } from '@workers-intelligence-commons/harness/script/node'
 
 const wasm = await WebAssembly.compile(
@@ -659,6 +660,53 @@ describe('a run that is cut short', () => {
     expect(w.runs).toHaveLength(1)
   })
 
+  test('an input that brings nothing leaves a script that is computing alone', async () => {
+    const { promise: held, resolve: release } = Promise.withResolvers<void>()
+    const real = isolateScripts({ wasm })
+    const w = world({
+      answers: [script('return await functions.send({})'), say('Done')],
+      options: {
+        script: {
+          engine: {
+            run: (job) => Effect.promise(() => held).pipe(Effect.andThen(real.engine.run(job))),
+          },
+        },
+      },
+    })
+    const at = '2026-01-01T00:00:00.000Z'
+    const known = { ...hello, key: 'mail-1', at }
+    const first = w.send(known)
+    while (!w.items().some((i) => i.kind === 'script_started')) await Bun.sleep(1)
+    const before = w.items().length
+    const deadline = {
+      type: 'deadline' as const,
+      at: '2026-01-01T00:02:02.000Z',
+      callIds: ['s1'],
+    }
+    expect(finalOf(await w.send(known))).toEqual(deadline)
+    expect(finalOf(await w.send({ type: 'timeout', at }))).toEqual(deadline)
+    expect(w.items()).toHaveLength(before)
+    release()
+    expect(finalOf(await first)).toEqual({ type: 'done' })
+    expect(w.result()).toEqual({ text: 'send ok', isError: false })
+    expect(w.runs).toHaveLength(1)
+  })
+
+  test('a timeout at the deadline ends a script whose program died, after a second delivery', async () => {
+    const w = world({
+      answers: [script('while (true) {}'), say('I see')],
+      options: { script: killed({ count: 0 }) },
+    })
+    const at = '2026-01-01T00:00:00.000Z'
+    const known = { ...hello, key: 'mail-1' }
+    await sendAndDie(w, at, known)
+    const final = finalOf(await w.send({ ...known, at }))
+    if (final?.type !== 'deadline') throw new Error(JSON.stringify(final))
+    expect(finalOf(await w.send({ type: 'timeout', at: final.at }))).toEqual({ type: 'done' })
+    expect(w.result()?.text).toStartWith('The script was cut short')
+    expect(w.requests).toHaveLength(2)
+  })
+
   test('another input during a run takes over, and the run that lost writes nothing', async () => {
     const { promise: held, resolve: release } = Promise.withResolvers<void>()
     const real = isolateScripts({ wasm })
@@ -753,12 +801,121 @@ describe('the check of the data of a call', () => {
     const url = { type: 'object', properties: { url: { type: 'string', format: 'url' } } }
     expect(await take({ url: 'https://example.org/a?b#c' }, url)).toBe('take ok')
     expect(await take({ url: 'not an address' }, url)).toBe('refused')
+    const addresses = [
+      'http://localhost',
+      'http://localhost:3000/a',
+      'http://a_b.org',
+      'https://a--b.org',
+      'https://a-b.example.org:8080/x?y#z',
+      'https://example.org?q=1',
+      'ftp://user:pw@example.org/',
+      'http://10.0.0.1',
+      'http://8.8.8.8/',
+      'http://192.168.1.1',
+      'HTTPS://EXAMPLE.ORG',
+      'http://a.b',
+      'http://é.example',
+      'http://example.org/a b',
+      'http://a@b@example.org',
+      'http://-a.org',
+      'http://example.org:1',
+      'http://',
+      'mailto:a@b.org',
+      'http://1.2.3.4.org',
+      'http://a..org',
+    ]
+    const answers = []
+    for (const address of addresses) answers.push((await take({ url: address }, url)) === 'take ok')
+    expect(answers).toEqual(
+      addresses.map((address) => inputErrors(url, { url: address }) === undefined),
+    )
     // A long text beside a short one that has a pattern is not read by the pattern.
     const letter = {
       type: 'object',
       properties: { to: { type: 'string', pattern: '^\\w+$' }, body: { type: 'string' } },
     }
     expect(await take({ to: 'you', body: 'x'.repeat(6e4) }, letter)).toBe('take ok')
+  })
+})
+
+/** Sends inputs, given as code, to a tool with this schema, which must take them all. */
+const takes = async (inputs: string, inputSchema: ToolSpec['inputSchema']) => {
+  const code = `const inputs = ${inputs}
+    for (const input of inputs) await functions.take(input)
+    return inputs.length`
+  const { result, runs } = await sendTo(code, inputSchema)
+  expect(result).toEqual({ text: String(runs), isError: false })
+}
+
+describe('valid data is never refused for what lies beside a costly rule', () => {
+  const texts = { type: 'array', items: { type: 'string' } }
+  test('an array that may not repeat an item, beside arrays that may', async () => {
+    const schema = {
+      type: 'object',
+      properties: { tags: { ...texts, uniqueItems: true }, rows: { type: 'array' } },
+    }
+    const row = `{ id: i % 249, name: 'person ' + (i % 249), note: 'x'.repeat(80) }`
+    await takes(
+      `[{ tags: ['a', 'b'], rows: Array.from({ length: 250 }, (_, i) => (${row})) }]`,
+      schema,
+    )
+    await takes(
+      `[{ tags: ['a'], rows: Array.from({ length: 3000 }, (_, i) => 20 + (i % 5)) }]`,
+      schema,
+    )
+    await takes(
+      `[{ lists: Array.from({ length: 200 }, (_, i) => ({ tags: ['a', 'b' + i], n: [i, i, i] })) }]`,
+      {
+        type: 'object',
+        properties: { lists: { type: 'array', items: { $ref: '#/$defs/list' } } },
+        $defs: { list: { type: 'object', properties: { tags: { ...texts, uniqueItems: true } } } },
+      },
+    )
+  })
+
+  test('long texts beside a format, or read by a pattern through a reference', async () => {
+    const mail = {
+      type: 'object',
+      properties: { to: { type: 'string', format: 'email' }, body: { type: 'string' } },
+    }
+    await takes(`[{ to: 'ann@example.org', body: 'x'.repeat(40_000) }]`, mail)
+    const document = {
+      type: 'object',
+      properties: {
+        day: { $ref: '#/$defs/day' },
+        body: { type: 'string' },
+        code: { $ref: '#/$defs/code' },
+      },
+      $defs: {
+        day: { type: 'string', format: 'date' },
+        code: { type: 'string', pattern: '[a-z]+\\d$' },
+      },
+    }
+    await takes(
+      `Array.from({ length: 60 }, () => ({ day: '2026-01-02', body: 'x'.repeat(6000), code: 'ab1' }))`,
+      document,
+    )
+    const written = { type: 'object', properties: { body: { type: 'string', pattern: '\\S' } } }
+    await takes(`Array.from({ length: 15 }, () => ({ body: 'x'.repeat(60_000) }))`, written)
+  })
+
+  test('a rule reached through a reference that goes round still holds', async () => {
+    const tree = {
+      $defs: {
+        node: {
+          type: 'object',
+          properties: {
+            names: { ...texts, uniqueItems: true },
+            children: { type: 'array', items: { $ref: '#/$defs/node' } },
+          },
+        },
+      },
+      $ref: '#/$defs/node',
+    }
+    expect(await take({ children: [{ names: ['a', 'b'] }, { names: ['a'] }] }, tree)).toBe(
+      'take ok',
+    )
+    expect(await take({ children: [{ children: [{ names: ['a', 'a'] }] }] }, tree)).toBe('refused')
   })
 })
 
