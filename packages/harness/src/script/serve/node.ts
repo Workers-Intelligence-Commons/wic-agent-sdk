@@ -36,7 +36,7 @@ export async function serveScript(): Promise<never> {
       watch(job.limits.computeMs + WATCH_GRACE_MS)
       const module = await WebAssembly.compile(wasm.slice())
       await send({ type: 'started' })
-      await send(await runScriptJob(module, job, () => performance.now()))
+      await send(await runScriptJob(module, job, { now: () => performance.now(), killed: true }))
       break
     }
   } catch (error) {

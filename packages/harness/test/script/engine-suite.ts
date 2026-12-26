@@ -11,7 +11,7 @@ export type EngineCase = {
   needs?: 'clock' | 'process'
 }
 
-const START = Date.parse('2026-01-01T00:00:00.000Z')
+export const START = Date.parse('2026-01-01T00:00:00.000Z')
 
 export const job = (script: string, more: Partial<ScriptJob> = {}): ScriptJob => ({
   script,
@@ -26,7 +26,7 @@ const limits = (l: Partial<ScriptJob['limits']>) => ({
   limits: { ...DEFAULT_SCRIPT_LIMITS, computeMs: 400, ...l },
 })
 
-function equal(actual: unknown, expected: unknown) {
+export function equal(actual: unknown, expected: unknown) {
   const [a, e] = [JSON.stringify(actual), JSON.stringify(expected)]
   if (a !== e) throw new Error(`expected ${e}\nreceived ${a?.slice(0, 2_000)}`)
 }
@@ -369,6 +369,18 @@ export const engineCases: readonly EngineCase[] = [
     },
   },
   {
+    name: 'an engine that breaks while it is stopped only ends the script',
+    run: async (engine) => {
+      // The engine frees twice what these functions hold, at some of the places it is stopped.
+      const script = `const known = Array.from({ length: 5000 }, (_, i) => 'ref-' + i * 3)
+        const rows = Array.from({ length: 1000 }, (_, i) => ({ ref: 'ref-' + i * 7 }))
+        for (;;) rows.filter((r) => known.find((k) => k === r.ref))`
+      for (const computeMs of [40, 50, 60, 70, 80, 90]) {
+        await fails(engine, job(script, limits({ computeMs })), 'time', /was stopped/u)
+      }
+    },
+  },
+  {
     name: 'a script makes no code from text and no big number',
     run: async (engine) => {
       const make = `
@@ -384,6 +396,8 @@ export const engineCases: readonly EngineCase[] = [
       for (const big of ['return typeof 5n', 'f(...0x5n)', 'return `${1_0n}`']) {
         await fails(engine, job(big), 'error', /no big numbers/u)
       }
+      // The engine says first what does not parse for another reason.
+      await fails(engine, job('const s = "5n"; let b = ;'), 'error', /does not parse/u)
       equal(await value(engine, 'const n5n = 5, a = 10; return "n" + n5n + a'), 'n510')
     },
   },
@@ -453,7 +467,9 @@ export const engineCases: readonly EngineCase[] = [
       const fill = 'const a = []\nwhile (true) a.push(new Uint8Array(1e6))'
       await fails(engine, job(fill, small), 'memory', /16 MB.*\(line 2/u)
       await fails(engine, job(`try { ${fill} } catch { return 1 }`, small), 'memory', /./u)
-      await fails(engine, job('new Array(1e9).fill(0)', small), 'time', /would compute/u)
+      // Where the engine's functions are paid for, this one is too long, and elsewhere too large.
+      const large = await engine(job('new Array(1e9).fill(0)', small))
+      equal(large.type === 'failed' && ['time', 'memory'].includes(large.reason), true)
     },
   },
   {

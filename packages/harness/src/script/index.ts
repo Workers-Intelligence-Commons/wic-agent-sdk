@@ -23,8 +23,8 @@ export type IsolateScriptOptions = ScriptOptions & {
   /**
    * A clock in milliseconds that runs while a program computes, such as `Date.now` in a browser. It
    * stops a script on time, except in operators written one after the other on large data. Without
-   * it, the engine counts the work of the script, and does not see that of any operator on large
-   * data: only the platform or a process then ends it.
+   * it, the engine counts the work of the script, and does not see that of an operator, or of a few
+   * functions of the language, on large data: only the platform then ends it.
    */
   now?: () => number
 }
@@ -41,7 +41,7 @@ export const isolateScripts = (options: IsolateScriptOptions): ScriptMode =>
     {
       run: (job) =>
         Effect.tryPromise({
-          try: () => runScriptJob(options.wasm, job, options.now),
+          try: () => runScriptJob(options.wasm, job, options.now ? { now: options.now } : {}),
           catch: (cause) => new ScriptsFailed({ message: `the engine stopped: ${String(cause)}` }),
         }),
     },

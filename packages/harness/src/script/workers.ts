@@ -12,7 +12,7 @@ import { isolateScripts, type ScriptOptions } from './index.ts'
 /**
  * The script mode, its engine in the Worker that calls it. A Worker's clock stands still while it
  * computes, so the engine limits the amount of work. Set a limit on processor time for the Worker:
- * it alone ends a loop of operators on large data, with the request it belongs to.
+ * it alone ends a loop of operators, or of a few functions of the language, on large data, with the request it belongs to.
  */
 export const workersScripts = (options: ScriptOptions = {}): ScriptMode =>
   isolateScripts({ ...options, wasm })

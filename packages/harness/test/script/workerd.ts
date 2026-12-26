@@ -11,6 +11,7 @@ import type { ScriptJob } from '../../src/script-job.ts'
 import { messageReader, readMessage, writeJob } from '../../src/script/frames.ts'
 import { runScriptJob } from '../../src/script/vm.ts'
 import { engineCases, finish, job, type RunJob } from './engine-suite.ts'
+import { ordinaryCases } from './ordinary.ts'
 
 type Runtime = { ready: Promise<URL>; dispose: () => Promise<void> }
 
@@ -88,7 +89,8 @@ async function check(name: string, run: () => Promise<void>) {
   }
 }
 
-for (const c of engineCases) if (!c.needs) await check(c.name, () => c.run(inWorker))
+for (const c of [...engineCases, ...ordinaryCases])
+  if (!c.needs) await check(c.name, () => c.run(inWorker))
 await check(
   'an image made in a Worker goes on in this process, and the other way round',
   async () => {

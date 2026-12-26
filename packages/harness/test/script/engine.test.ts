@@ -11,6 +11,7 @@ import { isolateScripts } from '../../src/script/index.ts'
 import { processScripts } from '../../src/script/node.ts'
 import { ENGINE_VERSION } from '../../src/script/vm.ts'
 import { engineCases, job } from './engine-suite.ts'
+import { ordinaryCases } from './ordinary.ts'
 
 const at = (path: string) => fileURLToPath(new URL(path, import.meta.url))
 const wasm = await readFile(fileURLToPath(import.meta.resolve('quickjs-wasi/quickjs.wasm')))
@@ -38,7 +39,7 @@ const runIn = (mode: ScriptMode) => (of: ScriptJob) => Effect.runPromise(mode.en
 
 for (const [name, { mode, holds }] of Object.entries(engines)) {
   describe(`the script engine ${name}`, () => {
-    for (const c of engineCases) {
+    for (const c of [...engineCases, ...ordinaryCases]) {
       if (c.needs && !holds.includes(c.needs)) continue
       test(c.name, () => c.run(runIn(mode)), 30_000)
     }

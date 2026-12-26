@@ -13,10 +13,10 @@ import { PRELUDE, PRELUDE_FILE, SCRIPT_FILE } from './prelude.ts'
 export const ENGINE_VERSION = '3.11.0'
 
 /** Names what an image depends on besides its script; an image made under another name is not used. */
-const engineName = () => {
+const engineName = (pays: boolean) => {
   const bytes = sha256(new TextEncoder().encode(PRELUDE + METER))
   const prelude = Array.from(bytes.slice(0, 8), (b) => b.toString(16).padStart(2, '0')).join('')
-  return `quickjs-wasi/${ENGINE_VERSION}/image-3/${prelude}`
+  return `quickjs-wasi/${ENGINE_VERSION}/image-4/${pays ? 'pays' : 'free'}/${prelude}`
 }
 
 /**
@@ -33,9 +33,12 @@ const INTRINSICS = (Intrinsics.ALL & ~Intrinsics.WEAK_REF & ~Intrinsics.PERFORMA
  */
 const STEPS_LEFT_AT = 292
 const FIRST_STEPS = 10_000
-/** With a clock, a few steps between two looks at it. Without one, only the count matters. */
+/**
+ * With a clock, a few steps between two looks at it. Without one, only the count matters, and in a
+ * process that is killed, a late look costs nothing.
+ */
 const STEPS_WITH_CLOCK = 32
-const STEPS_WITHOUT_CLOCK = 1_000
+const STEPS_OTHERWISE = 1_000
 
 /**
  * What a step and a small job, such as the end of an `await`, cost where no clock runs, as in a
@@ -51,7 +54,9 @@ const COUNT_AFTER_CLOCK = 10
  * A big number written in the source, or what looks like one inside a text. Operators on big numbers
  * can last for seconds, and without this and what the meter removes, a script cannot make any.
  */
-const BIG_NUMBER = /(?<![\w$])(?:0[xob][\da-f_]+|\d[\d_]*)n(?![\w$])/iu
+const BIG_NUMBER = /(?<![\p{ID_Continue}$])(0[xob][\da-f_]+|\d[\d_]*)n(?![\p{ID_Continue}$])/giu
+
+const wrapped = (script: string) => `(async (functions) => {\n${script}\n})`
 
 const MAX_NAME = 256
 /** Whoever stores or reads the data later walks it by recursion, on a stack the harness does not know. */
@@ -114,11 +119,14 @@ async function packImage(header: Header, memory: Uint8Array): Promise<Uint8Array
   return out
 }
 
-function readHeader(image: Uint8Array): { header: Header; packed: Uint8Array } | undefined {
+function readHeader(
+  image: Uint8Array,
+  engine: string,
+): { header: Header; packed: Uint8Array } | undefined {
   try {
     const length = new DataView(image.buffer, image.byteOffset, image.byteLength).getUint32(0)
     const header = JSON.parse(new TextDecoder().decode(image.subarray(4, 4 + length))) as Header
-    if (header.engine !== engineName()) return undefined
+    if (header.engine !== engine) return undefined
     return { header, packed: image.subarray(4 + length) }
   } catch {
     return undefined
@@ -151,10 +159,26 @@ const parsed = (json: string): { value: unknown } | undefined => {
   }
 }
 
+export type RunOptions = {
+  /**
+   * A clock in milliseconds, for the limit on the time the script computes; without it, only the
+   * amount of work is limited.
+   */
+  now?: () => number
+  /**
+   * Whether what runs the engine is killed once the script is late. Then no step has to end by
+   * itself, and the script runs at the speed of the engine alone.
+   */
+  killed?: boolean
+}
+
 /** One engine, from its creation to its end. */
 class Run {
   readonly #job: ScriptJob
   readonly #now: (() => number) | undefined
+  /** Whether the engine's own functions are paid for; not where a process can be killed. */
+  readonly #pays: boolean
+  readonly #steps: number
   /** When the current stretch of the script started; the engine's own start is not its time. */
   #runningSince: number | undefined
   #vm!: QuickJS
@@ -164,6 +188,8 @@ class Run {
   #usedMs = 0
   #countedNs = 0
   #late = false
+  /** The engine itself broke, and answers nothing more. */
+  #broken = false
   /** The script is late because of a step that was not made. */
   #refused = false
   /** Calls the script has made since its start, and the characters of their inputs. */
@@ -176,9 +202,11 @@ class Run {
   readonly #unhandled = new Map<number, string>()
   #newlyUnhandled: { identity: number; reason: JSValueHandle }[] = []
 
-  constructor(job: ScriptJob, now: (() => number) | undefined) {
+  constructor(job: ScriptJob, { now, killed = false }: RunOptions) {
     this.#job = job
     this.#now = now
+    this.#pays = !killed
+    this.#steps = now && !killed ? STEPS_WITH_CLOCK : STEPS_OTHERWISE
     this.#clock = job.startedAt
   }
 
@@ -187,11 +215,10 @@ class Run {
       wasm,
       memoryLimit: this.#job.limits.memoryBytes,
       interruptHandler: () => {
-        const steps = this.#now ? STEPS_WITH_CLOCK : STEPS_WITHOUT_CLOCK
-        this.#countedNs += steps * NS_PER_STEP
+        this.#countedNs += this.#steps * NS_PER_STEP
         const stops = this.#failure !== undefined || this.#isLate()
         // Nothing of the script goes on after this, and reading where it was takes a few steps too.
-        this.#setSteps(stops ? STEPS_WITHOUT_CLOCK : steps)
+        this.#setSteps(stops ? STEPS_OTHERWISE : this.#steps)
         return stops
       },
       onUnhandledRejection: (promise: JSValueHandle, reason: JSValueHandle, handled: boolean) => {
@@ -227,7 +254,7 @@ class Run {
 
   /** Says after how many steps the engine asks again whether to go on. */
   #setSteps(steps: number) {
-    this.#stepsLeft()[0] = steps
+    if (!this.#broken) this.#stepsLeft()[0] = steps
   }
 
   #spentMs() {
@@ -242,12 +269,14 @@ class Run {
     return this.#late
   }
 
-  /** Takes the cost of a long step before it is made, and ends the script when it is too much. */
+  /**
+   * Takes the cost of a long step, and ends the script when it is too much. A clock tells the time
+   * better than a price, so with one, only a step that alone is longer than the limit is refused.
+   */
   #charge = (cost?: JSValueHandle): JSValueHandle => {
     const ns = cost?.isNumber ? cost.toNumber() : 0
     if (ns > 0) this.#countedNs += ns
-    const left = this.#job.limits.computeMs - this.#spentMs()
-    this.#refused ||= !this.#late && ns / 1e6 > left
+    this.#refused ||= !this.#late && ns / 1e6 > this.#job.limits.computeMs
     this.#late ||= this.#now !== undefined && this.#refused
     if (this.#failure || this.#isLate()) {
       this.#setSteps(1)
@@ -378,6 +407,8 @@ class Run {
     const { script, limits } = this.#job
     const { message, stack } = (error ?? {}) as { message?: string; stack?: string }
     const place = placeOf(stack, script)
+    // This version of the engine can break when it is stopped inside functions within functions.
+    this.#broken ||= error instanceof WebAssembly.RuntimeError
     if (this.#late) {
       this.#fail(
         'time',
@@ -421,6 +452,27 @@ class Run {
     }
   }
 
+  /** Whether the engine reads the source, without running it. */
+  #parses(script: string): boolean {
+    try {
+      const flags = EvalFlags.STRICT | EvalFlags.COMPILE_ONLY
+      this.#timed(() => this.#vm.evalCode(wrapped(script), SCRIPT_FILE, flags)).dispose()
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  /**
+   * Whether the source has a big number outside a text, a comment or a pattern. The engine tells
+   * them apart: `5 5` in the place of `5n` is fine inside one of these, and an error anywhere else.
+   */
+  #hasBigNumber(): boolean {
+    const { script } = this.#job
+    const without = script.replace(BIG_NUMBER, '$1 5')
+    return without !== script && !this.#parses(without) && this.#parses(script)
+  }
+
   async #create(wasm: WebAssembly.Module) {
     const vm = await QuickJS.create({ ...this.#options(wasm), intrinsics: INTRINSICS })
     this.#vm = vm
@@ -444,19 +496,17 @@ class Run {
     vm.callFunction(
       vm.evalCode(METER, METER_FILE),
       vm.undefined,
-      vm.newFunction('charge', this.#charge),
+      this.#pays ? vm.newFunction('charge', this.#charge) : vm.undefined,
     ).dispose()
-    if (BIG_NUMBER.test(this.#job.script)) {
-      return this.#fail(
-        'error',
-        'A script has no big numbers, such as 5n. Write plain numbers, and cut such a word in two inside a text.',
-      )
+    if (this.#hasBigNumber()) {
+      return this.#fail('error', 'A script has no big numbers, such as 5n. Write plain numbers.')
     }
     let body: JSValueHandle
     try {
-      const code = `(async (functions) => {\n${this.#job.script}\n})`
       // A script that closes its own function already runs here.
-      body = this.#timed(() => vm.evalCode(code, SCRIPT_FILE, EvalFlags.STRICT))
+      body = this.#timed(() =>
+        vm.evalCode(wrapped(this.#job.script), SCRIPT_FILE, EvalFlags.STRICT),
+      )
     } catch (error) {
       const { name, message, stack } = error as Error
       if (name === 'SyntaxError') {
@@ -471,7 +521,7 @@ class Run {
 
   /** Starts from an image; false when it cannot, and then nothing of the script has run. */
   async #restore(wasm: WebAssembly.Module, image: Uint8Array): Promise<boolean> {
-    const read = readHeader(image)
+    const read = readHeader(image, engineName(this.#pays))
     if (!read) return false
     const { header } = read
     try {
@@ -479,7 +529,7 @@ class Run {
       const vm = await QuickJS.restore(QuickJS.deserializeSnapshot(memory), this.#options(wasm))
       vm.registerHostCallback('ask', this.#ask)
       vm.registerHostCallback('end', this.#ended)
-      vm.registerHostCallback('charge', this.#charge)
+      if (this.#pays) vm.registerHostCallback('charge', this.#charge)
       this.#deliver = vm.importHandle(header.deliver)
       this.#describe = vm.importHandle(header.describe)
       this.#vm = vm
@@ -521,7 +571,7 @@ class Run {
   async #image(): Promise<Uint8Array> {
     const vm = this.#vm
     const header: Header = {
-      engine: engineName(),
+      engine: engineName(this.#pays),
       usedMs: this.#usedMs,
       countedNs: this.#countedNs,
       sent: this.#sent,
@@ -566,16 +616,13 @@ class Run {
   }
 }
 
-/**
- * Runs a job. `now` is a clock in milliseconds, for the limit on the time the script computes;
- * without it, only the amount of work is limited.
- */
+/** Runs a job, from its start or from its image, until it ends or waits. */
 export async function runScriptJob(
   wasm: WebAssembly.Module,
   job: ScriptJob,
-  now?: () => number,
+  options: RunOptions = {},
 ): Promise<ScriptStep> {
-  const run = new Run(job, now)
+  const run = new Run(job, options)
   try {
     return await run.run(wasm)
   } finally {
