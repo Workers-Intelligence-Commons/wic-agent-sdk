@@ -29,6 +29,7 @@ import {
   withoutBackground,
 } from './tools.ts'
 import { inputErrors } from './validate.ts'
+import { boundedInputErrors } from './validate-bounded.ts'
 import { compactionRange, modelView, type ViewEntry, viewSize } from './view.ts'
 
 /** The closed list of what an application sends to a conversation. */
@@ -159,6 +160,8 @@ export type Report = (
       calls: readonly { name: string; input: unknown }[]
       image?: string | undefined
     }
+  /** The engine is about to run the script. */
+  | { type: 'script_started'; callId: string }
   /** The call of a script does not fit the tools there are, so it reaches none. */
   | { type: 'call_rejected'; callId: string; error: string }
   | { type: 'script_done'; callId: string; value: unknown }
@@ -352,6 +355,10 @@ function callsMade(state: State, script: CallState): string {
   })
   return `Before that, it had called: ${list.join('; ')}.`
 }
+
+/** What the model is told of a script whose run has a start and no end. */
+const CUT_SHORT =
+  'The script was cut short while it was computing, either because it computed for too long or because something else stopped it, such as another input. It was not run again. If you write it again, do less in one script.'
 
 /** Ends a script that has no result, and the calls it still had. */
 function failScript(
@@ -614,12 +621,20 @@ function scriptItems(
 
 /** Why the tools a conversation has now cannot take the call of a script; undefined when one can. */
 export function functionErrors(
-  call: Pick<CallState, 'tool' | 'input'>,
+  state: State,
+  call: CallState,
   spec: ToolSpec | undefined,
 ): string | undefined {
-  return spec
-    ? inputErrors(spec.inputSchema, call.input)
-    : `There is no function named ${call.tool}. ${LIST_FUNCTIONS_TOOL.name} lists them.`
+  if (!spec) {
+    return `There is no function named ${call.tool}. ${LIST_FUNCTIONS_TOOL.name} lists them.`
+  }
+  const before = state.calls.slice(
+    0,
+    state.calls.findIndex((c) => c.callId === call.callId),
+  )
+  const same = before.filter((c) => c.within === call.within && c.tool === call.tool)
+  const earlier = same.map((c) => c.input)
+  return boundedInputErrors(spec.inputSchema, call.input, earlier)
 }
 
 /** Closes the call of a script that its tool never received. */
@@ -689,6 +704,11 @@ export function record(state: State, report: Report, limits: Limits = {}): Item[
       if (script?.script && isOpen(script)) scriptItems(w, state, script, report)
       break
     }
+    case 'script_started':
+      if (findCall(state, report.callId)?.script) {
+        w.add({ kind: 'script_started', callId: report.callId })
+      }
+      break
     case 'call_rejected': {
       const call = findCall(state, report.callId)
       if (call?.within === undefined || call.permission !== 'unchecked') break
@@ -818,6 +838,13 @@ export function next(state: State, at: string, limits: Limits = {}, room?: numbe
     return { type: 'write', items: w.items }
   }
 
+  // The run that this call to `send` begins ends before the next step, so this one is of another.
+  const cutShort = state.calls.find((c) => c.result === 'none' && c.script?.running)
+  if (cutShort) {
+    failScript(w, state, cutShort, CUT_SHORT, limits)
+    return { type: 'write', items: w.items }
+  }
+
   // `say` is the harness's own and asks no permission: what it says is already in the journal.
   const isSay = (c: CallState) => opened.freeText === 'private' && c.tool === SAY_TOOL.name
   const said = state.calls.find(
@@ -825,7 +852,7 @@ export function next(state: State, at: string, limits: Limits = {}, room?: numbe
       isSay(c) && c.result === 'none' && (c.permission === 'unchecked' || c.permission === 'allow'),
   )
   if (said) {
-    const error = said.within === undefined ? undefined : functionErrors(said, SAY_TOOL)
+    const error = said.within === undefined ? undefined : functionErrors(state, said, SAY_TOOL)
     if (error) rejectCall(w, state, said, error, limits)
     else close(w, said, text('Said.'), false)
     return { type: 'write', items: w.items }

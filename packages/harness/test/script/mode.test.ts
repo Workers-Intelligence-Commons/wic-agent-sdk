@@ -24,6 +24,7 @@ import {
   permissionsFromPromise,
   type PromiseScriptImages,
   replay,
+  type ScriptMode,
   type SendFailed,
   type ToolRequest,
   type ToolRun,
@@ -131,6 +132,7 @@ function world(w: World) {
   }
   const items = () => journal.items('c1')
   return {
+    harness,
     send,
     items,
     requests,
@@ -453,7 +455,9 @@ describe('a script that ends badly', () => {
 
   test('a stop ends a step that nothing else can end, with its process', async () => {
     const w = world({
-      answers: [script('return "a".repeat(1e6).includes("a".repeat(5e5) + "b")')],
+      answers: [
+        script(`const s = "a".repeat(3e6), a = s + "b", b = s + "c";${'a < b;'.repeat(2e4)}`),
+      ],
       options: {
         script: processScripts(),
         // Without the stop, the script would hold the turn for a minute.
@@ -614,6 +618,147 @@ describe('a waiting script', () => {
     await allow(w)
     expect(w.requests).toHaveLength(2)
     expect(replay(w.items()).calls.every((c) => c.result === 'final')).toBe(true)
+  })
+})
+
+/** An engine that never answers, as one whose program is ended while it runs. */
+function killed(starts: { count: number }, after = 0): ScriptMode {
+  const real = isolateScripts({ wasm })
+  return {
+    engine: {
+      run: (job) => (starts.count++ < after ? real.engine.run(job) : Effect.never),
+    },
+  }
+}
+
+/** Sends an input and leaves once a run has begun, as a program that ends there. */
+async function sendAndDie(w: ReturnType<typeof world>, at: string, body: InputBody, nth = 1) {
+  let begun = 0
+  for await (const event of w.harness.send('c1', { ...body, at } as Input)) {
+    if (event.type === 'item' && event.item.kind === 'script_started' && ++begun === nth) break
+  }
+}
+
+describe('a run that is cut short', () => {
+  test('ends the script with what it had done, and frees the conversation', async () => {
+    const starts = { count: 0 }
+    const w = world({
+      answers: [script('await functions.send({}); while (true) {}'), say('I see')],
+      options: { script: killed(starts, 1) },
+    })
+    await sendAndDie(w, '2026-01-01T00:00:00.500Z', hello, 2)
+    expect(w.runs.map((r) => r.tool)).toEqual(['send'])
+    const before = starts.count
+    const events = await w.send({ type: 'message', parts: text('Are you there?') })
+    expect(finalOf(events)).toEqual({ type: 'done' })
+    expect(starts.count).toBe(before)
+    expect(w.requests).toHaveLength(2)
+    expect(w.result()?.isError).toBe(true)
+    expect(w.result()?.text).toStartWith('The script was cut short')
+    expect(w.result()?.text).toEndWith('Before that, it had called: send (1 call).')
+    expect(w.runs).toHaveLength(1)
+  })
+
+  test('another input during a run takes over, and the run that lost writes nothing', async () => {
+    const { promise: held, resolve: release } = Promise.withResolvers<void>()
+    const real = isolateScripts({ wasm })
+    const w = world({
+      answers: [script('return await functions.send({})'), say('Both read')],
+      options: {
+        script: {
+          engine: {
+            run: (job) => Effect.promise(() => held).pipe(Effect.andThen(real.engine.run(job))),
+          },
+        },
+      },
+    })
+    const first = w.send(hello)
+    while (!w.items().some((i) => i.kind === 'script_started')) await Bun.sleep(1)
+    await w.send({ type: 'message', parts: text('And this') })
+    release()
+    const events = await first
+    expect(JSON.stringify(events.at(-1))).toContain('JournalConflict')
+    expect(w.runs).toEqual([])
+    expect(w.result()?.text).toEndWith('None of its functions had run.')
+    expect(w.requests.at(-1)?.view.map((e) => e.kind)).toContain('tool_result')
+  })
+})
+
+const sendTo = (code: string, inputSchema: ToolSpec['inputSchema']) => {
+  const w = world({ tools: [tool('take', { inputSchema })], answers: [script(code)] })
+  return w.send(hello).then(() => ({ result: w.result(), runs: w.runs.length }))
+}
+
+const take = (input: unknown, schema: ToolSpec['inputSchema']) =>
+  sendTo(
+    `try { return await functions.take(${JSON.stringify(input)}) } catch { return 'refused' }`,
+    schema,
+  ).then((r) => r.result?.text)
+
+describe('the check of the data of a call', () => {
+  const items = { type: 'object', properties: { items: { type: 'array', uniqueItems: true } } }
+
+  test('takes a time that follows the size of the data, whatever the rules', async () => {
+    const start = performance.now()
+    const unique = await sendTo(
+      `for (let n = 0; n < 15; n++) {
+        await functions.take({ items: Array.from({ length: 5800 }, (_, i) => ({ i })) })
+      }
+      return 'sent'`,
+      items,
+    )
+    expect(unique).toEqual({ result: { text: 'sent', isError: false }, runs: 15 })
+    const repeated = await sendTo(
+      `const items = Array.from({ length: 5800 }, (_, i) => ({ i }))
+      items.push({ i: 5799 })
+      try { await functions.take({ items }) } catch (e) { return e.message }`,
+      items,
+    )
+    expect(repeated.result?.text).toContain('an item is repeated')
+    const address = await sendTo(
+      'try { await functions.take({ url: "http://" + "a".repeat(60) + "! " }) } catch (e) { return e.message }',
+      { type: 'object', properties: { url: { type: 'string', format: 'url' } } },
+    )
+    expect(address.result?.text).toContain("does not match the tool's schema")
+    const spaces = await sendTo(
+      `let refused = 0
+      for (let i = 0; i < 15; i++) {
+        try { await functions.take({ name: ' '.repeat(6e4) + 'x y' }) } catch { refused++ }
+      }
+      return refused`,
+      { type: 'object', properties: { name: { type: 'string', pattern: '^\\s*\\S+\\s*$|\\s+$' } } },
+    )
+    expect(spaces).toEqual({ result: { text: '15', isError: false }, runs: 0 })
+    // These took more than a minute together.
+    expect(performance.now() - start).toBeLessThan(10_000)
+  }, 120_000)
+
+  test('gives the answers the rules give', async () => {
+    expect(
+      await take(
+        {
+          items: [
+            { a: 1, b: 2 },
+            { b: 2, a: 1 },
+          ],
+        },
+        items,
+      ),
+    ).toBe('refused')
+    expect(await take({ items: [1, '1', [1], { a: 1 }] }, items)).toBe('take ok')
+    // A property may have the name of a rule.
+    const named = { type: 'object', properties: { uniqueItems: true }, additionalProperties: false }
+    expect(await take({ uniqueItems: 1 }, named)).toBe('take ok')
+    expect(await take({ other: 1 }, named)).toBe('refused')
+    const url = { type: 'object', properties: { url: { type: 'string', format: 'url' } } }
+    expect(await take({ url: 'https://example.org/a?b#c' }, url)).toBe('take ok')
+    expect(await take({ url: 'not an address' }, url)).toBe('refused')
+    // A long text beside a short one that has a pattern is not read by the pattern.
+    const letter = {
+      type: 'object',
+      properties: { to: { type: 'string', pattern: '^\\w+$' }, body: { type: 'string' } },
+    }
+    expect(await take({ to: 'you', body: 'x'.repeat(6e4) }, letter)).toBe('take ok')
   })
 })
 

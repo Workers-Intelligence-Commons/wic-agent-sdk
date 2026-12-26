@@ -435,7 +435,7 @@ export const run = (
             Effect.gen(function* () {
               const target = yield* resolve(step.call, toolMode, opened)
               if (step.call.within !== undefined) {
-                const rejected = functionErrors(step.call, target.spec)
+                const rejected = functionErrors(state, step.call, target.spec)
                 if (rejected !== undefined) return { rejected }
               }
               return yield* permissions.check({
@@ -582,6 +582,8 @@ export const run = (
         case 'run_script': {
           const call = step.call
           const { callId } = call
+          // Written first, so that a run that ends this program is seen to have begun.
+          yield* write(record(state, { type: 'script_started', callId, at }, limits))
           const ran = yield* stoppable<ScriptStep | ScriptsFailure, never, Services>(
             options.stop,
             (scripts

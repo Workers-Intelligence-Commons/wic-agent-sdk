@@ -18,7 +18,13 @@ export type JournalViolation =
   | { _tag: 'FunctionWithoutScript'; callId: string }
   | {
       _tag: 'ItemWithoutCall'
-      kind: 'permission' | 'tool_running' | 'tool_question' | 'tool_answer' | 'script_paused'
+      kind:
+        | 'permission'
+        | 'tool_running'
+        | 'tool_question'
+        | 'tool_answer'
+        | 'script_started'
+        | 'script_paused'
       callId: string
     }
 
@@ -72,6 +78,7 @@ export function journalViolations(items: readonly Item[]): JournalViolation[] {
         break
       }
       case 'permission':
+      case 'script_started':
       case 'script_paused':
       case 'tool_running':
       case 'tool_question':

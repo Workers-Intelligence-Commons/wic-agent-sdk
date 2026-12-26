@@ -151,6 +151,12 @@ export type ItemBody =
    */
   | { kind: 'function_call'; callId: string; within: string; tool: string; input: unknown }
   /**
+   * The engine is about to run the script, from its start or from where it waited. The run ends with
+   * `script_paused` or with the result of the script. When neither follows, the run was cut short, and
+   * the script is not run again, since what stopped it could stop it each time.
+   */
+  | { kind: 'script_started'; callId: string }
+  /**
    * The script received every result written before this item, and waits for others. `image` is the
    * SHA-256, in hexadecimal, of the image its engine gave of it.
    */
