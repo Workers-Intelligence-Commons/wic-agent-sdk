@@ -13,6 +13,7 @@ import {
   interruption,
   type Limits,
   next,
+  reachedInputErrors,
   record,
 } from './decide.ts'
 import {
@@ -313,6 +314,9 @@ export const run = (
             options.stop,
             Effect.gen(function* () {
               const target = yield* resolve(step.call, toolMode, opened)
+              // The tools may not have been listed when the model answered.
+              const unfit = reachedInputErrors(step.call, toolMode, target.specs)
+              if (unfit !== undefined) return { unfit }
               return yield* permissions.check({
                 conversationId,
                 callId: step.call.callId,
@@ -330,8 +334,15 @@ export const run = (
             yield* stopHere([])
             continue
           }
+          const { callId } = step.call
           yield* write(
-            record(state, { type: 'permission', callId: step.call.callId, answer, at }, limits),
+            record(
+              state,
+              'unfit' in answer
+                ? { type: 'unfit', callId, error: answer.unfit, at }
+                : { type: 'permission', callId, answer, at },
+              limits,
+            ),
           )
           break
         }
@@ -512,7 +523,7 @@ export const run = (
             (p) => p.type === 'tool_call' && p.tool === CALL_TOOL.name,
           )
           // The response is paid for and must be written: when the tools cannot be listed, the
-          // tools its calls reach are checked when they run instead.
+          // tools its calls reach are checked before their permission is asked instead.
           const specs =
             toolMode === 'open' && asksCallTool
               ? yield* listTools().pipe(

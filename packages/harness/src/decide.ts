@@ -111,6 +111,8 @@ export type AssistantPart =
 /** What the harness learns from the work it did itself during a call to `send`. */
 export type Report = (
   | { type: 'permission'; callId: string; answer: PermissionAnswer }
+  /** The input of the call does not fit its tool, so its permission is not asked. */
+  | { type: 'unfit'; callId: string; error: string }
   /**
    * In the open mode, `specs` is the tool list read for this response: the modes and input schema
    * of the tools `call_tool` reaches come from it.
@@ -411,7 +413,19 @@ function callInputErrors(
   specs: readonly ToolSpec[] | undefined,
 ): string | undefined {
   const outer = inputErrors(presented.inputSchema, part.input)
-  if (outer || toolMode !== 'open' || part.tool !== CALL_TOOL.name || !specs) return outer
+  return outer || !specs ? outer : reachedInputErrors(part, toolMode, specs)
+}
+
+/**
+ * Why the input that `call_tool` passes does not fit the tool it reaches, or undefined, also for a
+ * call that does not go through `call_tool`.
+ */
+export function reachedInputErrors(
+  part: { tool: string; input: unknown },
+  toolMode: ToolMode,
+  specs: readonly ToolSpec[],
+): string | undefined {
+  if (toolMode !== 'open' || part.tool !== CALL_TOOL.name) return undefined
   const reached = reachedTool(part, toolMode)
   const spec = specs.find((t) => t.name === reached.tool)
   if (!spec) return `There is no tool named ${reached.tool}.`
@@ -423,7 +437,8 @@ function callInputErrors(
  * gets a new one derived from the conversation, because the harness tells calls apart by it and
  * some providers reuse identifiers such as `call_0`. A call whose input does not fit its tool, or
  * that reaches through `call_tool` a tool missing from `specs`, gets its error result right after
- * the response. Without `specs`, those reached tools are checked only when they run.
+ * the response. Without `specs`, those reached tools are checked before the permission of their
+ * call is asked.
  */
 function responseItems(
   w: ReturnType<typeof writer>,
@@ -487,6 +502,11 @@ export function record(state: State, report: Report, limits: Limits = {}): Item[
       if (call?.permission === 'unchecked' && call.result === 'none') {
         permissionItems(w, call, report.answer)
       }
+      break
+    }
+    case 'unfit': {
+      const call = findCall(state, report.callId)
+      if (call?.permission === 'unchecked' && isOpen(call)) close(w, call, text(report.error), true)
       break
     }
     case 'model_response':

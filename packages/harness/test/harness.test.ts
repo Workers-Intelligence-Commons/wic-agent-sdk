@@ -1170,6 +1170,38 @@ describe('open tool mode, failures', () => {
     expect(w.requests).toHaveLength(2)
   })
 
+  test('a listing failure leaves no call unchecked: an input that does not fit asks no permission', async () => {
+    let lists = 0
+    const w = world({
+      options: {
+        toolMode: 'open',
+        tools: toolsFromPromise({
+          list: () => {
+            if (++lists === 1) throw new ToolFailed({ message: 'registry down' })
+            return [strictEcho]
+          },
+          run: async (r) => (w.runs.push(r), { type: 'done', output: [] }),
+        }),
+      },
+      model: (_, n) =>
+        n === 0
+          ? [
+              ...call('k1', 'call_tool', { name: 'echo', input: { text: 5 } }),
+              ...call('k2', 'call_tool', { name: 'nope', input: {} }),
+              ...call('k3', 'call_tool', { name: 'echo', input: { text: 'x' } }),
+            ]
+          : say('Done'),
+    })
+    const events = await w.send(hello)
+    const results = w.items().flatMap((i) => (i.kind === 'tool_result' ? [textOf(i)] : []))
+    expect(results[0]).toContain('does not match')
+    expect(results[1]).toBe('There is no tool named nope.')
+    expect(w.permissionRequests.map((r) => r.callId)).toEqual(['k3'])
+    expect(w.runs.map((r) => r.callId)).toEqual(['k3'])
+    expect(finalOf(events)).toEqual({ type: 'final', final: { type: 'done' } })
+    expect(journalViolations(w.items())).toEqual([])
+  })
+
   test('an input that opens nothing lists no tool, so a listing failure cannot hide its answer', async () => {
     let lists = 0
     const w = world({
