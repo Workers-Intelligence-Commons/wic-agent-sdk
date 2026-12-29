@@ -18,11 +18,16 @@ export type ModelItem =
 
 export type ViewEntry = ModelItem | Summary
 
-// Meta belongs to the application, and usage is a record of what a response cost: neither reaches
-// the model.
+// Meta belongs to the application, usage is a record of what a response cost, and the display of a
+// result is for the application to show: none of them reaches the model.
 function seenByModel<T extends Item>(item: T): T {
-  if (!('meta' in item) && !('usage' in item)) return item
-  const { meta: _, usage: _usage, ...rest } = item as T & { usage?: unknown }
+  if (!('meta' in item) && !('usage' in item) && !('display' in item)) return item
+  const {
+    meta: _,
+    usage: _usage,
+    display: _display,
+    ...rest
+  } = item as T & { usage?: unknown; display?: unknown }
   return rest as T
 }
 

@@ -5,7 +5,13 @@ import { Cause, Context, Effect, Stream } from 'effect'
 
 import { combineTools } from './combine.ts'
 import type { Input } from './decide.ts'
-import { type HarnessConfig, type HarnessEvent, replayConversation, send } from './engine.ts'
+import {
+  type HarnessConfig,
+  type HarnessEvent,
+  replayConversation,
+  send,
+  type SendOptions,
+} from './engine.ts'
 import {
   AdapterCrashed,
   JournalConflict,
@@ -61,14 +67,23 @@ export type Harness = {
   /**
    * The events of one input, ending with `final` or `failed`; it never throws. The work waits for
    * the loop at each event, so leaving the loop early stops it there: at most the items behind the
-   * event not yet read are written, and nothing after them.
+   * event not yet read are written, and nothing after them. To stop and keep what the model had
+   * streamed, abort `options.stop` and read on until the end.
    */
-  send: (conversationId: string, input: Input) => AsyncIterable<HarnessEvent | SendFailed>
+  send: (
+    conversationId: string,
+    input: Input,
+    options?: SendOptions,
+  ) => AsyncIterable<HarnessEvent | SendFailed>
   /** The state rebuilt from the journal, or the journal's failure. */
   replay: (conversationId: string) => Promise<State | JournalFailure>
   /** The same work as an Effect stream and an Effect, with every port already provided. */
   effect: {
-    send: (conversationId: string, input: Input) => Stream.Stream<HarnessEvent, SendFailure>
+    send: (
+      conversationId: string,
+      input: Input,
+      options?: SendOptions,
+    ) => Stream.Stream<HarnessEvent, SendFailure>
     replay: (conversationId: string) => Effect.Effect<State, JournalFailure>
   }
 }
@@ -92,8 +107,8 @@ export function createHarness(options: HarnessOptions): Harness {
     Context.add(Journal, journalFromPromise(journal)),
   )
   // Both entry points report a defect, in an adapter or in the harness, as `AdapterCrashed`.
-  const effectSend = (conversationId: string, input: Input) =>
-    send(config, conversationId, input).pipe(
+  const effectSend = (conversationId: string, input: Input, sendOptions?: SendOptions) =>
+    send(config, conversationId, input, sendOptions).pipe(
       Stream.provideContext(context),
       Stream.catchCause((cause) =>
         Cause.hasInterruptsOnly(cause) ? Stream.failCause(cause) : Stream.fail(failureOf(cause)),
@@ -102,9 +117,9 @@ export function createHarness(options: HarnessOptions): Harness {
   const effectReplay = (conversationId: string) =>
     replayConversation(conversationId).pipe(Effect.provideContext(context))
   return {
-    send: (conversationId, input) =>
+    send: (conversationId, input, sendOptions) =>
       Stream.toAsyncIterable(
-        effectSend(conversationId, input).pipe(
+        effectSend(conversationId, input, sendOptions).pipe(
           Stream.catchCause((cause) =>
             Cause.hasInterruptsOnly(cause)
               ? Stream.empty

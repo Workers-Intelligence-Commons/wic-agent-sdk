@@ -47,7 +47,7 @@ const harness = createHarness({
   journal,       // port: the items of a conversation
 })
 
-harness.send(conversationId, input)  →  a stream of events, then a final state
+harness.send(conversationId, input, { stop })  →  a stream of events, then a final state
 ```
 
 The inputs form a closed list:
@@ -59,6 +59,8 @@ The inputs form a closed list:
 - an interruption. It fails the calls that still wait, for a permission or an awaited outcome, and leaves running background calls running: their outcomes may still arrive, and the application cancels them if it wants;
 - a request to resume unfinished work, after a wake-up, after a turn that ran out of budget or after a failed model call. A resume starts no new work: to have an agent act on a wake-up, the application sends context;
 - a timeout, sent at or after the time of a deadline, which fails the calls that waited too long.
+
+The application can stop a call to `send` while it runs, through a signal it gives with the input. The work in progress ends. A model response that was streaming is written as far as it had streamed, marked as stopped, without its tool calls, so none of them runs. The model receives it in later requests as a reply that was stopped. The calls that wait then fail as on an interruption, and the call ends with its final state.
 
 Every input carries the current time. A message, context or a message from another agent may also carry an idempotency key: given again under the same key, whatever its time, it is written once, so that a sender that retries delivers it once.
 
@@ -181,6 +183,16 @@ The harness and its adapters support the protocols built around agents in recent
 | Clients and agents | ACP for editors, AG-UI for web interfaces                               |
 | Agents and agents  | A2A                                                                     |
 | Instructions       | Agent Skills, AGENTS.md                                                 |
+
+### MCP extensions
+
+An extension of MCP adds to the protocol something that a server and an application both have to support, for example MCP Apps, through which a server gives a page to show with one of its tools. The SDK aims to support every official extension, so that an application does not speak the protocol of an extension itself. The extensions that add a way to sign in to a server are the exception, because signing in belongs to the application, whatever the method, as the section Authentication says.
+
+Some of what an extension asks needs a screen, the person, a store or a clock, which belong to the application. The SDK hands that part over as typed values and takes the answer the same way. It announces an extension to a server only when the application says that it does its part.
+
+For MCP Apps, the SDK reads the page from the server and checks the addresses it declares. It keeps the data that a tool result holds for the page beside the parts the model reads, and the model never receives it. The SDK hides from the model the tools that a server offers to its pages only. A page can call only the tools of the server connection it came from, and the SDK refuses it those that the server does not offer to pages.
+
+The SDK also reads and writes the messages exchanged with the page, over the channel that the application gives it. The application draws the page, isolates it, and decides whether a call that the page asks for may run.
 
 ## Packages
 

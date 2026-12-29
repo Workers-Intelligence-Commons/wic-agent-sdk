@@ -86,6 +86,14 @@ export function toolsConformance(
               run.output.every(validPart),
               `the output is made of parts: ${JSON.stringify(run)}`,
             )
+            if (run.display !== undefined) {
+              // The journal keeps the display, so it must come back from JSON unchanged.
+              checkEqual(
+                JSON.parse(JSON.stringify(run.display)),
+                run.display,
+                'the display is JSON',
+              )
+            }
           } else if (run.type === 'question') {
             check(
               run.question !== undefined,
