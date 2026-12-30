@@ -61,6 +61,15 @@ test('the process has none of the variables of the application', async () => {
   expect(failure.toString()).toContain('ended without an answer (7)')
 })
 
+test('the process has the variables its program needs to start', async () => {
+  const code = 'process.exit(process.env.WIC_TEST_NEEDED === "x" ? 9 : 7)'
+  const child = { command: 'node', args: ['-e', code], env: { WIC_TEST_NEEDED: 'x' } }
+  const failure = await Effect.runPromise(
+    Effect.flip(processScripts({ child }).engine.run(job('return 1'))),
+  )
+  expect(failure.toString()).toContain('ended without an answer (9)')
+})
+
 test('the process ends by itself when the application is killed', async () => {
   const code = `
     import { Effect } from 'effect'

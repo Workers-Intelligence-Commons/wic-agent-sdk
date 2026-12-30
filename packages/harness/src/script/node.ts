@@ -15,12 +15,20 @@ import type { ScriptJob, ScriptStep } from '../script-job.ts'
 import { type ChildMessage, messageReader, readMessage, writeJob } from './frames.ts'
 import { scriptMode, type ScriptOptions } from './index.ts'
 
+export type ScriptChild = {
+  command: string
+  args: readonly string[]
+  env?: Readonly<Record<string, string>>
+}
+
 export type ProcessScriptOptions = ScriptOptions & {
   /**
    * The program that calls `serveScript`, from `./script/node/child`, for an application that is bundled or compiled. By
-   * default, the runtime of the application runs the file of this package.
+   * default, the runtime of the application runs the file of this package. The program receives no
+   * variable of the environment but those of `env`, for what it needs to start, such as
+   * `ELECTRON_RUN_AS_NODE` for the program of an Electron application.
    */
-  child?: { command: string; args: readonly string[] }
+  child?: ScriptChild
   /**
    * The file `quickjs.wasm` of the package `quickjs-wasi`, for an application that is bundled or
    * compiled. By default, it is read from the installed package.
@@ -32,7 +40,7 @@ export type ProcessScriptOptions = ScriptOptions & {
 const START_MS = 15_000
 const GRACE_MS = 2_000
 
-function installedChild() {
+function installedChild(): ScriptChild {
   const file = fileURLToPath(new URL('./child/node.ts', import.meta.url))
   // In a compiled application, the runtime is the application, which would start again.
   if (!existsSync(file)) {
@@ -72,14 +80,14 @@ const isStep = (message: ChildMessage): message is ScriptStep =>
     message.calls.every((c) => typeof c.name === 'string'))
 
 function runInProcess(
-  child: { command: string; args: readonly string[] },
+  child: ScriptChild,
   wasm: Uint8Array,
   job: ScriptJob,
   signal: AbortSignal,
 ): Promise<ScriptStep> {
   const { promise, resolve, reject } = Promise.withResolvers<ScriptStep>()
   const running = spawn(child.command, [...child.args], {
-    env: {},
+    env: { ...child.env },
     // Not the application's folder, nor one where another user could leave a file for the runtime.
     cwd: parse(process.cwd()).root,
     stdio: ['pipe', 'pipe', 'ignore'],
