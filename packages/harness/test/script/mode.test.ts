@@ -58,6 +58,16 @@ const say = (text: string): AssistantPart[] => [{ type: 'text', text }]
 const script = (code: string, callId = 's1'): AssistantPart[] => [
   { type: 'tool_call', callId, tool: 'run_script', input: { script: code } },
 ]
+const behind = (code: string, callId = 's1'): AssistantPart[] => [
+  { type: 'tool_call', callId, tool: 'run_script', input: { script: code, background: true } },
+]
+/** What the scripts that ran in the background gave the model. */
+const outcomeOf = (items: readonly Item[]) =>
+  items.flatMap((i) =>
+    i.kind === 'tool_outcome'
+      ? [i.output.map((p) => (p.type === 'text' ? p.text : '')).join('')]
+      : [],
+  )
 const list = (input: unknown, callId = 'l1'): AssistantPart[] => [
   { type: 'tool_call', callId, tool: 'list_functions', input },
 ]
@@ -328,6 +338,85 @@ describe('the calls of a script', () => {
     if (final?.type !== 'deadline') throw new Error(JSON.stringify(final))
     await late.send({ type: 'timeout', at: final.at })
     expect(late.result()?.text).toStartWith('late: ')
+  })
+
+  test('a script in the background leaves the model free, and its value comes later', async () => {
+    const place = imagePlace()
+    const w = world({
+      answers: [
+        behind('return (await functions.report({})) + " and " + (await functions.search({}))'),
+        say('I asked for it.'),
+        say('Meanwhile, hello.'),
+        say('It is there.'),
+      ],
+      tool: (r) => (r.tool === 'report' ? { type: 'running' } : done('found')),
+      options: { script: isolateScripts({ wasm, images: place.images }) },
+    })
+    const { callIds } = finalOf(await w.send(hello)) as { callIds: string[] }
+    const { callId } = w.functionCalls()[0] as ItemOf<'function_call'>
+    // The model already answered, with a receipt in place of the result.
+    expect(callIds).toEqual([callId])
+    expect(w.requests).toHaveLength(2)
+    expect(w.items().find((i) => i.kind === 'tool_result')).toMatchObject({ receipt: true })
+    // It answers the person while the script waits.
+    await w.send(hello)
+    expect(w.requests).toHaveLength(3)
+    expect(place.kept.size).toBe(1)
+    const final = finalOf(await w.send({ type: 'tool_outcome', callId, output: text('report') }))
+    expect(final?.type).toBe('done')
+    expect(outcomeOf(w.items())).toEqual(['report and found'])
+    expect(w.requests).toHaveLength(4)
+    expect(place.kept.size).toBe(0)
+    expect(w.runs.map((r) => r.tool)).toEqual(['report', 'search'])
+  })
+
+  test('a permission asked by a script in the background holds nothing but the script', async () => {
+    const w = world({
+      answers: [behind('return await functions.send({})'), say('Asked.'), say('Yes?')],
+      permission: () => ({ answer: 'pending' }),
+    })
+    await w.send(hello)
+    await w.send(hello)
+    expect(w.requests).toHaveLength(3)
+    expect(w.runs).toEqual([])
+    const { callId } = w.functionCalls()[0] as ItemOf<'function_call'>
+    await w.send({
+      type: 'permission',
+      callId,
+      decision: { answer: 'allow' },
+      decidedBy: 'person',
+    })
+    expect(outcomeOf(w.items())).toEqual(['send ok'])
+    expect(w.runs).toHaveLength(1)
+  })
+
+  test('an interruption leaves a script in the background when its calls already run', async () => {
+    const w = world({
+      answers: [behind('return await functions.report({})'), say('Asked.')],
+      tool: () => ({ type: 'running' }),
+    })
+    await w.send(hello)
+    await w.send({ type: 'interrupt' })
+    const { callId } = w.functionCalls()[0] as ItemOf<'function_call'>
+    await w.send({ type: 'tool_outcome', callId, output: text('the report') })
+    expect(outcomeOf(w.items())).toEqual(['the report'])
+
+    // One that waits for the person is stopped with its call, which then never runs.
+    const waits = world({
+      answers: [behind('return await functions.send({})'), say('Asked.')],
+      permission: () => ({ answer: 'pending' }),
+    })
+    await waits.send(hello)
+    await waits.send({ type: 'interrupt' })
+    expect(outcomeOf(waits.items())[0]).toStartWith('Interrupted.')
+    expect(waits.runs).toEqual([])
+    expect(finalOf(await waits.send({ type: 'resume' }))?.type).toBe('done')
+  })
+
+  test('a script in the background that fails says so as its outcome', async () => {
+    const w = world({ answers: [behind('throw new Error("no luck")'), say('Asked.')] })
+    await w.send(hello)
+    expect(outcomeOf(w.items())[0]).toContain('no luck')
   })
 
   test('one to a function that does not exist, or with a wrong input, runs nothing', async () => {

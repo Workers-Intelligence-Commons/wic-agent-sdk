@@ -77,13 +77,14 @@ export const RUN_SCRIPT_TOOL: ToolSpec = {
     'A function returns its result as text: when that text is JSON, read it with JSON.parse. When a call fails or is refused, it throws an error that says why.',
     'End with return value. You see only that value, so return what you need and nothing more.',
     'The script has the JavaScript language and your functions, and nothing else: no imports, network, files, timers or console.',
+    'A script waits for every call it makes, also for one that takes hours. Run such a script in the background to go on meanwhile.',
   ].join('\n'),
   inputSchema: {
     type: 'object',
     properties: { script: { type: 'string', description: 'The JavaScript to run.' } },
     required: ['script'],
   },
-  modes: ['awaited'],
+  modes: ['awaited', 'background'],
 }
 
 const SAY_FUNCTION =

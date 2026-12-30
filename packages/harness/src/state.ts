@@ -245,6 +245,13 @@ export function scriptResults(
 export const isOpen = (call: CallState) =>
   call.result === 'none' || (call.result === 'receipt' && !call.outcome)
 
+/**
+ * The call belongs to a script that runs in the background. The model goes on without it, since it
+ * already has the receipt of the script.
+ */
+export const isBehind = (state: State, call: CallState): boolean =>
+  call.within !== undefined && findCall(state, call.within)?.mode === 'background'
+
 export function openCalls(state: State): CallState[] {
   return state.calls.filter(isOpen)
 }

@@ -49,6 +49,7 @@ import {
   type CallState,
   extend,
   findCall,
+  isOpen,
   LIST_FUNCTIONS,
   replay,
   scriptResults,
@@ -205,7 +206,8 @@ export const run = (
         state = extend(state, items)
         for (const item of items) {
           yield* emit({ type: 'item', item })
-          if (item.kind === 'tool_result' && hadImage(before, item.callId)) {
+          const isEnd = item.kind === 'tool_result' || item.kind === 'tool_outcome'
+          if (isEnd && hadImage(before, item.callId)) {
             yield* withImages(item.callId, (images, ref) => images.remove(ref))
           }
         }
@@ -234,7 +236,7 @@ export const run = (
     const keepImages = Effect.gen(function* () {
       for (const [callId, { sha256, bytes }] of taken) {
         const call = findCall(state, callId)
-        if (call?.result !== 'none' || call.script?.image?.sha256 !== sha256) continue
+        if (!call || !isOpen(call) || call.script?.image?.sha256 !== sha256) continue
         if (bytes.length > MAX_KEPT_IMAGE) continue
         yield* withImages(callId, (images, ref) => images.save(ref, bytes))
       }

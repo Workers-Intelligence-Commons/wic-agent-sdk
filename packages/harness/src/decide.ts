@@ -17,7 +17,15 @@ import type {
   Trust,
 } from './journal.ts'
 import { DEFAULT_SCRIPT_LIMITS, type ScriptLimits } from './script-job.ts'
-import { type CallState, findCall, isOpen, openCalls, scriptResults, type State } from './state.ts'
+import {
+  type CallState,
+  findCall,
+  isBehind,
+  isOpen,
+  openCalls,
+  scriptResults,
+  type State,
+} from './state.ts'
 import {
   CALL_TOOL,
   callMode,
@@ -398,10 +406,23 @@ function budgetSpent(state: State, limits: Limits): boolean {
 
 /**
  * Fails the calls that wait and ends the need for an answer. A background call that already runs
- * keeps running: its outcome may still arrive.
+ * keeps running: its outcome may still arrive. So does a script in the background, with its calls,
+ * when it only waits for calls that already run.
  */
 function interruptItems(w: ReturnType<typeof writer>, state: State) {
-  const stopped = state.calls.filter((c) => isOpen(c) && !(c.result === 'receipt' && c.running))
+  const open = openCalls(state)
+  const kept = new Set(
+    open.flatMap((script) => {
+      const calls = open.filter((c) => c.within === script.callId)
+      const goesOn =
+        script.result === 'receipt' &&
+        script.script?.due === false &&
+        calls.length > 0 &&
+        calls.every((c) => c.running)
+      return goesOn ? [script, ...calls] : []
+    }),
+  )
+  const stopped = open.filter((c) => !(c.result === 'receipt' && c.running) && !kept.has(c))
   if (stopped.length === 0 && !state.needsAnswer) return
   for (const call of stopped) {
     const made = call.script ? ` ${callsMade(state, call)}` : ''
@@ -856,7 +877,7 @@ export function next(
   const w = writer(state, opened.conversationId, at)
 
   const now = Date.parse(at)
-  const cutShort = state.calls.find((c) => c.result === 'none' && c.script?.running)
+  const cutShort = state.calls.find((c) => isOpen(c) && c.script?.running)
   if (isIdle && cutShort?.script?.running) {
     // Whether that run still goes on cannot be known, so it is left the time to end.
     const end = Date.parse(cutShort.script.running) + RUN_ENDS_MS + scriptLimits(limits).computeMs
@@ -918,12 +939,22 @@ export function next(
   )
   if (runnable) return { type: 'run_tool', call: runnable }
 
+  // The harness's own script asks no permission, so its receipt comes from here.
+  const starting = state.calls.find(
+    (c) => c.script && c.mode === 'background' && c.result === 'none',
+  )
+  if (starting) {
+    const { callId } = starting
+    w.add({ kind: 'tool_result', callId, output: text(RECEIPT_RUNNING), receipt: true })
+    return { type: 'write', items: w.items }
+  }
+
   // A script goes on once every call that can run now has run, so that it goes on fewer times.
-  const script = state.calls.find((c) => c.result === 'none' && c.script?.due)
+  const script = state.calls.find((c) => isOpen(c) && c.script?.due)
   if (script) return { type: 'run_script', call: script }
 
   // A provider must get a result for every call before the model is called again.
-  if (state.calls.some((c) => c.result === 'none')) {
+  if (state.calls.some((c) => c.result === 'none' && !isBehind(state, c))) {
     return { type: 'finish', final: waitFor(state, limits) }
   }
 

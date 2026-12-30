@@ -32,7 +32,10 @@ export type JournalViolation =
 export function journalViolations(items: readonly Item[]): JournalViolation[] {
   const out: JournalViolation[] = []
   const ids = new Set<string>()
-  const calls = new Map<string, { mode: string; result?: boolean; receipt?: boolean }>()
+  const calls = new Map<
+    string,
+    { mode: string; result?: boolean; receipt?: boolean; behind?: true }
+  >()
   const outcomes = new Set<string>()
   let inResponse = false
   items.forEach((item, index) => {
@@ -43,7 +46,7 @@ export function journalViolations(items: readonly Item[]): JournalViolation[] {
     }
     const isOutput = isModelOutput(item)
     if (isOutput && !inResponse) {
-      const open = [...calls].filter(([, c]) => !c.result).map(([id]) => id)
+      const open = [...calls].filter(([, c]) => !c.result && !c.behind).map(([id]) => id)
       if (open.length > 0) out.push({ _tag: 'ModelBeforeResult', callIds: open })
     }
     inResponse = isOutput
@@ -54,10 +57,12 @@ export function journalViolations(items: readonly Item[]): JournalViolation[] {
         break
       case 'function_call': {
         const script = calls.get(item.within)
-        if (!script || script.result)
+        const behind = script?.receipt === true && !outcomes.has(item.within)
+        if (!script || (script.result && !behind))
           out.push({ _tag: 'FunctionWithoutScript', callId: item.callId })
         if (calls.has(item.callId)) out.push({ _tag: 'DuplicateCallId', callId: item.callId })
-        calls.set(item.callId, { mode: 'awaited' })
+        // The model goes on without the calls of a script in the background.
+        calls.set(item.callId, { mode: 'awaited', ...(behind ? { behind } : {}) })
         break
       }
       case 'tool_result': {
