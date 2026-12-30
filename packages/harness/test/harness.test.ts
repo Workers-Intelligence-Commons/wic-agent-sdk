@@ -1202,6 +1202,49 @@ describe('open tool mode, failures', () => {
     expect(journalViolations(w.items())).toEqual([])
   })
 
+  test('a listing failure does not change the way of a tool: one of the background runs there', async () => {
+    let lists = 0
+    const w = world({
+      options: {
+        toolMode: 'open',
+        tools: toolsFromPromise({
+          list: () => {
+            if (++lists === 1) throw new ToolFailed({ message: 'registry down' })
+            return [backgroundOnly, strictEcho]
+          },
+          run: async (r) => (w.runs.push(r), { type: 'running' }),
+        }),
+      },
+      model: (_, n) =>
+        n === 0
+          ? [
+              ...call('k1', 'call_tool', { name: 'build', input: { text: 'a' } }),
+              ...call('k2', 'call_tool', { name: 'echo', input: { text: 'b' }, background: true }),
+            ]
+          : say('Done'),
+    })
+    const events = await w.send(hello)
+    expect(w.permissionRequests.map((r) => r.mode)).toEqual(['background', 'background'])
+    expect(w.runs.map((r) => r.mode)).toEqual(['background', 'background'])
+    const receipts = w.items().flatMap((i) => (i.kind === 'tool_result' ? [i.receipt] : []))
+    expect(receipts).toEqual([true, true])
+    // The model already answered: only the outcomes, which arrive later as inputs, are waited for.
+    expect(last(w.items(), 'text')?.text).toBe('Done')
+    expect(finalOf(events)).toEqual({
+      type: 'final',
+      final: { type: 'waiting', callIds: ['k1', 'k2'] },
+    })
+    expect(journalViolations(w.items())).toEqual([])
+    await w.send({
+      type: 'tool_outcome',
+      callId: 'k1',
+      output: [{ type: 'text', text: 'built' }],
+      at: '2026-01-01T01:00:00.000Z',
+    } as Input)
+    expect(kinds(w.items())).toContain('tool_outcome')
+    expect(journalViolations(w.items())).toEqual([])
+  })
+
   test('an input that opens nothing lists no tool, so a listing failure cannot hide its answer', async () => {
     let lists = 0
     const w = world({

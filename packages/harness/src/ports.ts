@@ -4,7 +4,13 @@
 import { Context, type Effect, type Stream } from 'effect'
 
 import type { AssistantPart } from './decide.ts'
-import type { JournalFailure, ModelFailure, PermissionsFailure, ToolFailure } from './failures.ts'
+import type {
+  JournalFailure,
+  ModelFailure,
+  PermissionsFailure,
+  ScriptsFailure,
+  ToolFailure,
+} from './failures.ts'
 import type {
   CallMode,
   Item,
@@ -16,6 +22,7 @@ import type {
   ReasoningLevel,
   Trust,
 } from './journal.ts'
+import type { ScriptJob, ScriptStep } from './script-job.ts'
 import type { ToolAnnotations, ToolSpec } from './tools.ts'
 import type { ViewEntry } from './view.ts'
 
@@ -161,8 +168,34 @@ export type JournalPort = {
   ) => Effect.Effect<void, JournalFailure>
 }
 
+/**
+ * The inner boundary between the harness and the engine of the script mode. It runs a script as far
+ * as it goes with the answers it has. The engine keeps nothing between two runs. A script is done
+ * only once each of its calls has its answer.
+ */
+export type ScriptEnginePort = {
+  readonly run: (job: ScriptJob) => Effect.Effect<ScriptStep, ScriptsFailure>
+}
+
+export type ScriptImageRef = { conversationId: string; callId: string }
+
+/**
+ * Where an application keeps the images of waiting scripts, at most one for each call. The harness
+ * checks an image against the journal before it uses it, and does without one that is missing.
+ */
+export type ScriptImagesPort = {
+  readonly save: (ref: ScriptImageRef, image: Uint8Array) => Effect.Effect<void, ScriptsFailure>
+  readonly load: (ref: ScriptImageRef) => Effect.Effect<Uint8Array | undefined, ScriptsFailure>
+  readonly remove: (ref: ScriptImageRef) => Effect.Effect<void, ScriptsFailure>
+}
+
+/** What the entry points under `./script` give, and `createHarness` takes, for the script mode. */
+export type ScriptMode = { readonly engine: ScriptEnginePort; readonly images?: ScriptImagesPort }
+
 export class Model extends Context.Service<Model, ModelPort>()('wic/harness/Model') {}
 export class Tools extends Context.Service<Tools, ToolsPort>()('wic/harness/Tools') {}
+/** Only an application that uses the script mode provides it. */
+export class Scripts extends Context.Service<Scripts, ScriptMode>()('wic/harness/Scripts') {}
 export class Permissions extends Context.Service<Permissions, PermissionsPort>()(
   'wic/harness/Permissions',
 ) {}

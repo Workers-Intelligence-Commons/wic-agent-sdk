@@ -5,7 +5,7 @@ import { Data } from 'effect'
 
 import type { ModelFailureRecord } from './journal.ts'
 
-export type PortName = 'model' | 'tools' | 'permissions' | 'journal'
+export type PortName = 'model' | 'tools' | 'permissions' | 'journal' | 'scripts'
 
 /**
  * A port's adapter failed in a way its port does not name, such as an unexpected throw from a
@@ -41,6 +41,9 @@ export class ModelCutShort extends Data.TaggedError('ModelCutShort')<{
 /** A tool could not be listed or run. A tool that runs and reports an error returns `isError`. */
 export class ToolFailed extends Data.TaggedError('ToolFailed')<{ message: string }> {}
 
+/** The engine could not run a script, or an image could not be kept, for a reason outside it. */
+export class ScriptsFailed extends Data.TaggedError('ScriptsFailed')<{ message: string }> {}
+
 export class PermissionsFailed extends Data.TaggedError('PermissionsFailed')<{ message: string }> {}
 
 /** Someone wrote to the conversation after `expectedLast`, so the write was refused. */
@@ -59,6 +62,7 @@ export class InvalidInput extends Data.TaggedError('InvalidInput')<{ message: st
 
 export type ModelFailure = ModelFailed | ModelCutShort | AdapterCrashed
 export type ToolFailure = ToolFailed | AdapterCrashed
+export type ScriptsFailure = ScriptsFailed | AdapterCrashed
 export type PermissionsFailure = PermissionsFailed | AdapterCrashed
 export type JournalFailure = JournalConflict | JournalFailed | AdapterCrashed
 
@@ -75,7 +79,7 @@ export type SendFailure =
   | ToolFailure
 
 /** A failure in one sentence fragment, for a person or a model to read. */
-export function describeFailure(failure: SendFailure | ModelFailure): string {
+export function describeFailure(failure: SendFailure | ModelFailure | ScriptsFailure): string {
   switch (failure._tag) {
     case 'UnknownCall':
       return `unknown call ${failure.callId}`

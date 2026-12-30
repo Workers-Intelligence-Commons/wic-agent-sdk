@@ -91,6 +91,7 @@ export function presenter(routes: EditorRoutes = {}) {
       case 'reasoning':
         return streamed.reasoning || !entry.text ? [] : [chunk('agent_thought_chunk', entry.text)]
       case 'tool_call':
+      case 'function_call':
         return toolCall(entry)
       case 'permission':
         if (sayCalls.has(entry.callId) || entry.answer === 'pending') return []
@@ -116,7 +117,7 @@ export function presenter(routes: EditorRoutes = {}) {
     }
   }
 
-  function toolCall(entry: ItemOf<'tool_call'>): acp.SessionUpdate[] {
+  function toolCall(entry: ItemOf<'tool_call'> | ItemOf<'function_call'>): acp.SessionUpdate[] {
     const reached = reachedTool(entry, toolMode)
     if (privateText && entry.tool === SAY_TOOL.name) {
       sayCalls.add(entry.callId)
